@@ -6,82 +6,346 @@ kiemTraDangNhap();
 $userId = currentUserId();
 $username = $_SESSION['username'] ?? 'Người dùng';
 
+// Lấy yêu cầu chào mừng sau đăng nhập
+$speakWelcome = !empty($_SESSION['speak_welcome']);
+unset($_SESSION['speak_welcome']);
+
+// =====================================
+// 1. AJAX: LẤY LỜI NHẮC ĐẾN GIỜ
+// =====================================
+
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'due_reminders') {
+    header('Content-Type: application/json; charset=utf-8');
+
+    $q = $conn->prepare("
+        SELECT r.id, r.remind_at, t.title
+        FROM reminders r
+        JOIN tasks t ON t.id = r.task_id
+        WHERE t.user_id = ?
+          AND r.is_sent = 0
+          AND r.remind_at <= NOW()
+          AND t.status <> 'Đã hoàn thành'
+        ORDER BY r.remind_at ASC
+    ");
+
+    $q->bind_param("i", $userId);
+    $q->execute();
+
+    $items = $q->get_result()->fetch_all(MYSQLI_ASSOC);
+    $q->close();
+
+    echo json_encode($items, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// =====================================
+// 2. AJAX: ĐÁNH DẤU LỜI NHẮC ĐÃ ĐỌC
+// =====================================
+
+if (
+    $_SERVER['REQUEST_METHOD'] === 'POST'
+    && ($_POST['action'] ?? '') === 'mark_reminders'
+) {
+    header('Content-Type: application/json; charset=utf-8');
+
+    $ids = $_POST['ids'] ?? [];
+
+    if (is_array($ids)) {
+        $update = $conn->prepare("
+            UPDATE reminders r
+            JOIN tasks t ON t.id = r.task_id
+            SET r.is_sent = 1
+            WHERE r.id = ?
+              AND t.user_id = ?
+        ");
+
+        foreach ($ids as $id) {
+            $id = (int)$id;
+
+            if ($id > 0) {
+                $update->bind_param("ii", $id, $userId);
+                $update->execute();
+            }
+        }
+
+        $update->close();
+    }
+
+    echo json_encode(['success' => true]);
+    exit;
+}
+
+// =====================================
+// 3. TỰ ĐỘNG CHUYỂN SANG ĐANG THỰC HIỆN
+// =====================================
+
+$startTask = $conn->prepare("
+    UPDATE tasks
+    SET status = 'Đang thực hiện'
+    WHERE user_id = ?
+      AND status = 'Chưa bắt đầu'
+      AND CONCAT(start_date, ' ', start_time) <= NOW()
+");
+
+$startTask->bind_param("i", $userId);
+$startTask->execute();
+$startTask->close();
+
+// =====================================
+// 4. TỰ ĐỘNG HOÀN THÀNH THEO ƯU TIÊN
+// Cao: 5 tuần
+// Trung bình: 4 tuần
+// Thấp: 2 tuần
+// =====================================
+
+$completionRules = [
+    'Cao' => 5,
+    'Trung bình' => 4,
+    'Thấp' => 2
+];
+
+foreach ($completionRules as $level => $weeks) {
+    $autoComplete = $conn->prepare("
+        UPDATE tasks
+        SET status = 'Đã hoàn thành'
+        WHERE user_id = ?
+          AND priority = ?
+          AND status <> 'Đã hoàn thành'
+          AND CONCAT(start_date, ' ', start_time)
+              <= DATE_SUB(NOW(), INTERVAL $weeks WEEK)
+    ");
+
+    $autoComplete->bind_param("is", $userId, $level);
+    $autoComplete->execute();
+    $autoComplete->close();
+}
+
+// =====================================
+// 5. TẠO LỊCH NHẮC HẰNG TUẦN
+// Cao: Thứ 2, 4, 6, Chủ nhật
+// Trung bình: Thứ 3, 5, 7
+// Thấp: Thứ 4
+// =====================================
+
+$reminderDays = [
+    'Cao' => [1, 3, 5, 7],
+    'Trung bình' => [2, 4, 6],
+    'Thấp' => [3]
+];
+
+$taskQuery = $conn->prepare("
+    SELECT id, start_date, start_time, priority
+    FROM tasks
+    WHERE user_id = ?
+      AND status <> 'Đã hoàn thành'
+");
+
+$taskQuery->bind_param("i", $userId);
+$taskQuery->execute();
+
+$taskList = $taskQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+$taskQuery->close();
+
+$todayDate = new DateTime('today');
+
+foreach ($taskList as $task) {
+    $taskId = (int)$task['id'];
+    $priorityLevel = $task['priority'];
+
+    if (!isset($reminderDays[$priorityLevel])) {
+        continue;
+    }
+
+    $days = $reminderDays[$priorityLevel];
+
+    $startDate = new DateTime($task['start_date']);
+
+    if ($startDate < $todayDate) {
+        $startDate = clone $todayDate;
+    }
+
+    for ($i = 0; $i < 56; $i++) {
+        $reminderDate = clone $startDate;
+        $reminderDate->modify("+$i days");
+
+        $weekday = (int)$reminderDate->format('N');
+
+        if (!in_array($weekday, $days, true)) {
+            continue;
+        }
+
+        $remindAt = $reminderDate->format('Y-m-d')
+            . ' ' . $task['start_time'];
+
+        if (strtotime($remindAt) <= time()) {
+            continue;
+        }
+
+        $check = $conn->prepare("
+            SELECT id
+            FROM reminders
+            WHERE task_id = ?
+              AND remind_at = ?
+              AND reminder_type = 'weekly'
+            LIMIT 1
+        ");
+
+        $check->bind_param("is", $taskId, $remindAt);
+        $check->execute();
+
+        $exists = $check->get_result()->num_rows > 0;
+        $check->close();
+
+        if (!$exists) {
+            $insert = $conn->prepare("
+                INSERT INTO reminders
+                    (task_id, remind_at, reminder_type)
+                VALUES (?, ?, 'weekly')
+            ");
+
+            $insert->bind_param("is", $taskId, $remindAt);
+            $insert->execute();
+            $insert->close();
+        }
+    }
+}
+
+// =====================================
+// 6. CẬP NHẬT TRẠNG THÁI NHANH
+// =====================================
+
 $view = $_GET['view'] ?? 'list';
 
-if (!in_array($view, ['list','board','calendar'], true)) {
+if (!in_array($view, ['list', 'board', 'calendar'], true)) {
     $view = 'list';
 }
+
+if (
+    $_SERVER['REQUEST_METHOD'] === 'POST'
+    && isset($_POST['quick_status'])
+) {
+    $id = (int)($_POST['task_id'] ?? 0);
+    $s = $_POST['new_status'] ?? '';
+
+    if (in_array($s, statusList(), true)) {
+        $u = $conn->prepare("
+            UPDATE tasks
+            SET status = ?
+            WHERE id = ? AND user_id = ?
+        ");
+
+        $u->bind_param("sii", $s, $id, $userId);
+        $u->execute();
+        $u->close();
+    }
+
+    header("Location: index.php?view=" . urlencode($view));
+    exit;
+}
+
+// =====================================
+// 7. KÉO THẢ KANBAN
+// =====================================
+
+if (
+    $_SERVER['REQUEST_METHOD'] === 'POST'
+    && isset($_POST['drag_status'])
+) {
+    $id = (int)($_POST['task_id'] ?? 0);
+    $s = $_POST['new_status'] ?? '';
+
+    if (in_array($s, statusList(), true)) {
+        $u = $conn->prepare("
+            UPDATE tasks
+            SET status = ?
+            WHERE id = ? AND user_id = ?
+        ");
+
+        $u->bind_param("sii", $s, $id, $userId);
+        $u->execute();
+        $u->close();
+    }
+
+    http_response_code(204);
+    exit;
+}
+
+// =====================================
+// 8. TÌM KIẾM VÀ LỌC
+// =====================================
 
 $search = trim($_GET['search'] ?? '');
 $status = $_GET['status'] ?? '';
 $priority = $_GET['priority'] ?? '';
 $dateFilter = $_GET['date'] ?? '';
 
-$sql = "SELECT t.*,
-        p.name AS project_name,
-        GROUP_CONCAT(DISTINCT g.name SEPARATOR ', ') AS tag_names
-        FROM tasks t
-        LEFT JOIN task_projects tp ON tp.task_id=t.id
-        LEFT JOIN projects p ON p.id=tp.project_id
-        LEFT JOIN task_tags tt ON tt.task_id=t.id
-        LEFT JOIN tags g ON g.id=tt.tag_id
-        WHERE t.user_id=?";
+$sql = "
+    SELECT t.*,
+           p.name AS project_name,
+           GROUP_CONCAT(DISTINCT g.name SEPARATOR ', ') AS tag_names
+    FROM tasks t
+    LEFT JOIN task_projects tp ON tp.task_id = t.id
+    LEFT JOIN projects p ON p.id = tp.project_id
+    LEFT JOIN task_tags tt ON tt.task_id = t.id
+    LEFT JOIN tags g ON g.id = tt.tag_id
+    WHERE t.user_id = ?
+";
 
 $types = 'i';
 $params = [$userId];
 
 if ($search !== '') {
-
     $sql .= " AND (t.title LIKE ? OR t.description LIKE ?)";
-
     $types .= 'ss';
 
     $v = "%$search%";
-
     $params[] = $v;
     $params[] = $v;
 }
 
 if (in_array($status, statusList(), true)) {
-
-    $sql .= " AND t.status=?";
-
+    $sql .= " AND t.status = ?";
     $types .= 's';
     $params[] = $status;
 }
 
-if (in_array($priority, ['Cao','Trung bình','Thấp'], true)) {
-
-    $sql .= " AND t.priority=?";
-
+if (in_array($priority, ['Cao', 'Trung bình', 'Thấp'], true)) {
+    $sql .= " AND t.priority = ?";
     $types .= 's';
     $params[] = $priority;
 }
 
-if ($dateFilter !== '') {
-
-    $sql .= " AND t.start_date=?";
-
+if (
+    $dateFilter !== ''
+    && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFilter)
+) {
+    $sql .= " AND t.start_date = ?";
     $types .= 's';
     $params[] = $dateFilter;
 }
 
-$sql .= " GROUP BY t.id
-          ORDER BY t.start_date ASC,t.start_time ASC";
+$sql .= "
+    GROUP BY t.id
+    ORDER BY t.start_date ASC, t.start_time ASC
+";
 
 $stmt = $conn->prepare($sql);
-
 $stmt->bind_param($types, ...$params);
 $stmt->execute();
 
 $tasks = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
 $stmt->close();
 
-$c = $conn->prepare(
-    "SELECT COUNT(*) total,
-     SUM(status='Đã hoàn thành') done
-     FROM tasks WHERE user_id=?"
-);
+// =====================================
+// 9. THỐNG KÊ
+// =====================================
+
+$c = $conn->prepare("
+    SELECT COUNT(*) AS total,
+           SUM(status = 'Đã hoàn thành') AS done
+    FROM tasks
+    WHERE user_id = ?
+");
 
 $c->bind_param("i", $userId);
 $c->execute();
@@ -96,86 +360,9 @@ $today = date('Y-m-d');
 
 $upcoming = array_filter(
     $tasks,
-    fn($t) => $t['start_date'] > $today &&
-              $t['status'] !== 'Đã hoàn thành'
+    fn($t) => $t['start_date'] > $today
+        && $t['status'] !== 'Đã hoàn thành'
 );
-
-$rem = $conn->prepare(
-    "SELECT r.id,r.remind_at,t.title
-     FROM reminders r
-     JOIN tasks t ON t.id=r.task_id
-     WHERE t.user_id=?
-     AND r.is_sent=0
-     AND r.remind_at<=NOW()"
-);
-
-$rem->bind_param("i", $userId);
-$rem->execute();
-
-$dueReminders = $rem->get_result()->fetch_all(MYSQLI_ASSOC);
-$rem->close();
-
-if ($dueReminders) {
-
-    foreach ($dueReminders as $r) {
-
-        $u = $conn->prepare(
-            "UPDATE reminders SET is_sent=1 WHERE id=?"
-        );
-
-        $u->bind_param("i", $r['id']);
-        $u->execute();
-        $u->close();
-    }
-}
-
-if (
-    $_SERVER['REQUEST_METHOD'] === 'POST' &&
-    isset($_POST['quick_status'])
-) {
-
-    $id = (int)$_POST['task_id'];
-    $s = $_POST['new_status'] ?? '';
-
-    if (in_array($s, statusList(), true)) {
-
-        $u = $conn->prepare(
-            "UPDATE tasks SET status=?
-             WHERE id=? AND user_id=?"
-        );
-
-        $u->bind_param("sii", $s, $id, $userId);
-        $u->execute();
-        $u->close();
-    }
-
-    header("Location: index.php?view=" . urlencode($view));
-    exit;
-}
-
-if (
-    $_SERVER['REQUEST_METHOD'] === 'POST' &&
-    isset($_POST['drag_status'])
-) {
-
-    $id = (int)$_POST['task_id'];
-    $s = $_POST['new_status'] ?? '';
-
-    if (in_array($s, statusList(), true)) {
-
-        $u = $conn->prepare(
-            "UPDATE tasks SET status=?
-             WHERE id=? AND user_id=?"
-        );
-
-        $u->bind_param("sii", $s, $id, $userId);
-        $u->execute();
-        $u->close();
-    }
-
-    http_response_code(204);
-    exit;
-}
 
 function priorityClass($p) {
     return $p === 'Cao'
@@ -186,21 +373,16 @@ function priorityClass($p) {
 
 <!DOCTYPE html>
 <html lang="vi">
-
 <head>
-
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 
-<meta name="viewport"
-content="width=device-width, initial-scale=1">
-
-<title>Không gian công việc</title>
+<title>TASKFLOW - Quản lý công việc</title>
 
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
-rel="stylesheet">
+      rel="stylesheet">
 
 <style>
-
 :root {
     --bg: #f5f7fb;
     --panel: #fff;
@@ -218,7 +400,7 @@ body {
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font-family: Inter, Arial, sans-serif;
+    font-family: Arial, sans-serif;
 }
 
 .app {
@@ -236,7 +418,7 @@ body {
 
 .brand {
     font-weight: 800;
-    font-size: 19px;
+    font-size: 20px;
     margin: 0 10px 28px;
 }
 
@@ -299,7 +481,7 @@ body {
 
 .stats {
     display: grid;
-    grid-template-columns: repeat(3,minmax(0,1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 14px;
     margin-bottom: 22px;
 }
@@ -338,7 +520,6 @@ body {
 .tabs a.active {
     background: #edf1ff;
     color: var(--blue);
-    border-color: #dbe3ff;
 }
 
 .task {
@@ -383,7 +564,7 @@ body {
 
 .kanban {
     display: grid;
-    grid-template-columns: repeat(3,minmax(230px,1fr));
+    grid-template-columns: repeat(3, minmax(230px, 1fr));
     gap: 14px;
     overflow: auto;
 }
@@ -406,7 +587,7 @@ body {
 
 .calendar {
     display: grid;
-    grid-template-columns: repeat(7,minmax(100px,1fr));
+    grid-template-columns: repeat(7, minmax(100px, 1fr));
     gap: 7px;
     overflow: auto;
 }
@@ -477,7 +658,6 @@ body {
 }
 
 @media(max-width:900px) {
-
     .side {
         width: 190px;
     }
@@ -487,12 +667,11 @@ body {
     }
 
     .kanban {
-        grid-template-columns: repeat(3,270px);
+        grid-template-columns: repeat(3, 270px);
     }
 }
 
 @media(max-width:650px) {
-
     .app {
         display: block;
     }
@@ -500,8 +679,6 @@ body {
     .side {
         width: 100%;
         padding: 12px;
-        border-right: 0;
-        border-bottom: 1px solid var(--line);
     }
 
     .brand {
@@ -536,17 +713,11 @@ body {
         grid-template-columns: 1fr;
     }
 
-    .top {
-        align-items: flex-start;
-    }
-
     .calendar {
-        grid-template-columns: repeat(7,120px);
+        grid-template-columns: repeat(7, 120px);
     }
 }
-
 </style>
-
 </head>
 
 <body>
@@ -555,439 +726,395 @@ body {
 
 <aside class="side">
 
-<div class="brand">◈ TASKFLOW</div>
+    <div class="brand">◈ TASKFLOW</div>
 
-<div class="user">
+    <div class="user">
+        <div class="small muted">Đang đăng nhập</div>
+        <strong><?= e($username) ?></strong>
+    </div>
 
-<div class="small muted">Đang đăng nhập</div>
+    <nav>
+        <a class="navitem <?= $view === 'list' ? 'active' : '' ?>"
+           href="index.php?view=list">
+            ☷　Tất cả công việc
+        </a>
 
-<strong><?= e($username) ?></strong>
+        <a class="navitem" href="index.php?date=<?= e($today) ?>">
+            ☀　Hôm nay
+        </a>
 
-</div>
+        <a class="navitem" href="index.php?view=list&status=Chưa bắt đầu">
+            ◷　Sắp tới
+        </a>
 
-<nav>
+        <a class="navitem" href="index.php?status=Đã hoàn thành">
+            ✓　Đã hoàn thành
+        </a>
 
-<a class="navitem <?= $view === 'list' ? 'active' : '' ?>"
-href="index.php?view=list">
-☷　Tất cả công việc
-</a>
+        <div class="side-label">Không gian</div>
 
-<a class="navitem"
-href="index.php?date=<?= $today ?>">
-☀　Hôm nay
-</a>
+        <a class="navitem" href="caidat.php">
+            ▦　Dự án & nhãn
+        </a>
 
-<a class="navitem"
-href="index.php?view=list&status=Chưa bắt đầu">
-◷　Sắp tới
-</a>
+        <a class="navitem" href="caidat.php">
+            ⚙　Cài đặt
+        </a>
 
-<a class="navitem"
-href="index.php?status=Đã hoàn thành">
-✓　Đã hoàn thành
-</a>
+        <a class="navitem" href="taikhoan.php">
+            ♙　Tài khoản
+        </a>
 
-<div class="side-label">Không gian</div>
+        <a class="navitem" href="dangxuat.php">
+            ↪　Đăng xuất
+        </a>
+    </nav>
 
-<a class="navitem" href="caidat.php">
-▦　Dự án & nhãn
-</a>
-
-<a class="navitem" href="caidat.php">
-⚙　Cài đặt
-</a>
-
-<a class="navitem" href="taikhoan.php">
-♙　Tài khoản
-</a>
-
-<a class="navitem" href="dangxuat.php">
-↪　Đăng xuất
-</a>
-
-</nav>
-
-<a href="congviec.php" class="btn btn-primary w-100 mt-3">
-＋ Thêm việc nhanh
-</a>
+    <a href="congviec.php" class="btn btn-primary w-100 mt-3">
+        ＋ Thêm việc nhanh
+    </a>
 
 </aside>
 
 <main class="main">
 
-<div class="top">
+    <div class="top">
+        <div>
+            <div class="muted small"><?= date('d/m/Y') ?></div>
 
-<div>
+            <h2 class="fw-bold mb-1">
+                Không gian làm việc
+            </h2>
 
-<div class="muted small">
-<?= date('l, d/m/Y') ?>
-</div>
+            <div class="muted">
+                Tập trung vào những việc quan trọng nhất.
+            </div>
+        </div>
 
-<h2 class="fw-bold mb-1">
-Không gian làm việc
-</h2>
+        <div class="d-flex gap-2 flex-wrap">
+            <button class="btn btn-success" id="enableVoiceBtn">
+                🔊 Bật âm thanh
+            </button>
 
-<div class="muted">
-Tập trung vào những việc quan trọng nhất.
-</div>
+            <button class="btn btn-outline-secondary" id="themeBtn">
+                ☾ Giao diện
+            </button>
+        </div>
+    </div>
 
-</div>
+    <?php hienThongBao(); ?>
 
-<button class="btn btn-outline-secondary" id="themeBtn">
-☾ Giao diện
-</button>
+    <div class="stats">
 
-</div>
+        <div class="cardx">
+            <div class="muted">Tổng công việc</div>
+            <div class="statnum"><?= $total ?></div>
+        </div>
 
-<?php hienThongBao(); ?>
+        <div class="cardx">
+            <div class="muted">Đã hoàn thành</div>
+            <div class="statnum text-success"><?= $done ?></div>
+        </div>
 
-<div class="stats">
+        <div class="cardx">
+            <div class="muted">Sắp tới</div>
+            <div class="statnum"><?= count($upcoming) ?></div>
+        </div>
 
-<div class="cardx">
-<div class="muted">Tổng công việc</div>
-<div class="statnum"><?= $total ?></div>
-</div>
+    </div>
 
-<div class="cardx">
-<div class="muted">Đã hoàn thành</div>
-<div class="statnum text-success"><?= $done ?></div>
-</div>
+    <form class="toolbar" method="get">
 
-<div class="cardx">
-<div class="muted">Sắp tới</div>
-<div class="statnum"><?= count($upcoming) ?></div>
-</div>
+        <input type="hidden" name="view" value="<?= e($view) ?>">
 
-</div>
+        <input class="form-control"
+               name="search"
+               value="<?= e($search) ?>"
+               placeholder="Tìm kiếm công việc...">
 
-<form class="toolbar" method="get">
+        <select class="form-select"
+                name="priority"
+                style="max-width:160px">
 
-<input type="hidden" name="view"
-value="<?= e($view) ?>">
+            <option value="">Mọi ưu tiên</option>
 
-<input class="form-control"
-name="search"
-value="<?= e($search) ?>"
-placeholder="Tìm kiếm công việc...">
+            <?php foreach (['Cao','Trung bình','Thấp'] as $p): ?>
+                <option value="<?= e($p) ?>"
+                    <?= $priority === $p ? 'selected' : '' ?>>
+                    <?= e($p) ?>
+                </option>
+            <?php endforeach; ?>
 
-<select class="form-select"
-name="priority"
-style="max-width:160px">
+        </select>
 
-<option value="">Mọi ưu tiên</option>
+        <select class="form-select"
+                name="status"
+                style="max-width:190px">
 
-<?php foreach (['Cao','Trung bình','Thấp'] as $p): ?>
+            <option value="">Mọi trạng thái</option>
 
-<option <?= $priority === $p ? 'selected' : '' ?>>
-<?= $p ?>
-</option>
+            <?php foreach (statusList() as $s): ?>
+                <option value="<?= e($s) ?>"
+                    <?= $status === $s ? 'selected' : '' ?>>
+                    <?= e($s) ?>
+                </option>
+            <?php endforeach; ?>
 
-<?php endforeach; ?>
+        </select>
 
-</select>
+        <button class="btn btn-primary">Lọc</button>
 
-<select class="form-select"
-name="status"
-style="max-width:190px">
+        <a class="btn btn-light" href="index.php?view=<?= e($view) ?>">
+            Đặt lại
+        </a>
 
-<option value="">Mọi trạng thái</option>
+    </form>
 
-<?php foreach (statusList() as $s): ?>
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
 
-<option <?= $status === $s ? 'selected' : '' ?>>
-<?= e($s) ?>
-</option>
+        <div class="tabs">
+            <a class="<?= $view === 'list' ? 'active' : '' ?>" href="?view=list">
+                ☷ Danh sách
+            </a>
 
-<?php endforeach; ?>
+            <a class="<?= $view === 'board' ? 'active' : '' ?>" href="?view=board">
+                ▦ Kanban
+            </a>
 
-</select>
+            <a class="<?= $view === 'calendar' ? 'active' : '' ?>" href="?view=calendar">
+                ▣ Lịch
+            </a>
+        </div>
 
-<button class="btn btn-primary">Lọc</button>
+        <a href="congviec.php" class="btn btn-primary">
+            ＋ Thêm công việc
+        </a>
 
-<a class="btn btn-light"
-href="index.php?view=<?= e($view) ?>">
-Đặt lại
-</a>
+    </div>
 
-</form>
+    <?php if (!$tasks): ?>
 
-<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div class="cardx empty">
+            <div style="font-size:34px">☀</div>
 
-<div class="tabs">
+            <h5>Chưa có công việc phù hợp</h5>
 
-<a class="<?= $view === 'list' ? 'active' : '' ?>"
-href="?view=list">
-☷ Danh sách
-</a>
+            <p>Thêm một công việc để bắt đầu kế hoạch của bạn.</p>
 
-<a class="<?= $view === 'board' ? 'active' : '' ?>"
-href="?view=board">
-▦ Kanban
-</a>
+            <a class="btn btn-primary" href="congviec.php">
+                Thêm công việc
+            </a>
+        </div>
 
-<a class="<?= $view === 'calendar' ? 'active' : '' ?>"
-href="?view=calendar">
-▣ Lịch
-</a>
+    <?php elseif ($view === 'list'): ?>
 
-</div>
+        <?php foreach ($tasks as $t): ?>
 
-<a href="congviec.php" class="btn btn-primary">
-＋ Thêm công việc
-</a>
+            <article class="task">
 
-</div>
+                <div class="d-flex justify-content-between gap-3 flex-wrap">
 
-<?php if (!$tasks): ?>
+                    <div class="flex-grow-1">
 
-<div class="cardx empty">
+                        <h6>
+                            <a class="text-decoration-none text-reset"
+                               href="suacongviec.php?id=<?= (int)$t['id'] ?>">
+                                <?= e($t['title']) ?>
+                            </a>
+                        </h6>
 
-<div style="font-size:34px">☀</div>
+                        <div class="meta mb-2">
+                            <?= e($t['description']) ?>
+                        </div>
 
-<h5>Chưa có công việc phù hợp</h5>
+                        <div class="meta">
+                            📅 <?= e(date('d/m/Y', strtotime($t['start_date']))) ?>
 
-<p>Thêm một công việc để bắt đầu kế hoạch của bạn.</p>
+                           　◷ <?= e(substr($t['start_time'], 0, 5)) ?>
+                        </div>
 
-<a class="btn btn-primary" href="congviec.php">
-Thêm công việc
-</a>
+                        <div class="meta mt-1">
+                            <?= e($t['project_name'] ?? '') ?>
+                        </div>
 
-</div>
+                        <?php if (!empty($t['tag_names'])): ?>
+                            <small class="text-primary">
+                                <?= e($t['tag_names']) ?>
+                            </small>
+                        <?php endif; ?>
 
-<?php elseif ($view === 'list'): ?>
+                    </div>
 
-<?php foreach ($tasks as $t): ?>
+                    <div class="text-end">
 
-<article class="task">
+                        <span class="priority <?= priorityClass($t['priority']) ?>">
+                            <?= e($t['priority']) ?>
+                        </span>
 
-<div class="d-flex justify-content-between gap-3 flex-wrap">
+                        <form method="post" class="mt-2">
 
-<div class="flex-grow-1">
+                            <input type="hidden"
+                                   name="task_id"
+                                   value="<?= (int)$t['id'] ?>">
 
-<h6>
-<a class="text-decoration-none text-reset"
-href="suacongviec.php?id=<?= $t['id'] ?>">
-<?= e($t['title']) ?>
-</a>
-</h6>
+                            <select name="new_status"
+                                    class="form-select form-select-sm"
+                                    onchange="this.form.submit()">
 
-<div class="meta mb-2">
-<?= e($t['description']) ?>
-</div>
+                                <?php foreach (statusList() as $s): ?>
+                                    <option value="<?= e($s) ?>"
+                                        <?= $t['status'] === $s ? 'selected' : '' ?>>
+                                        <?= e($s) ?>
+                                    </option>
+                                <?php endforeach; ?>
 
-<div class="meta">
+                            </select>
 
-📅 <?= e(date('d/m/Y', strtotime($t['start_date']))) ?>
+                            <input type="hidden" name="quick_status" value="1">
 
-　◷ <?= e(substr($t['start_time'], 0, 5)) ?>
+                        </form>
 
-　<?= !empty($t['deadline'])
-    ? '⏳ ' . e(date('d/m/Y H:i', strtotime($t['deadline'])))
-    : '' ?>
+                        <div class="mt-2">
+                            <a href="suacongviec.php?id=<?= (int)$t['id'] ?>"
+                               class="small">Sửa</a>
 
-</div>
+                            ·
 
-<div class="meta mt-1">
-<?= e($t['project_name'] ?? '') ?>
-</div>
+                            <a href="xoacongviec.php?id=<?= (int)$t['id'] ?>"
+                               class="small text-danger"
+                               onclick="return confirm('Xóa công việc này?')">
+                                Xóa
+                            </a>
+                        </div>
 
-<?php if ($t['tag_names']): ?>
+                    </div>
 
-<small class="text-primary">
-<?= e($t['tag_names']) ?>
-</small>
+                </div>
 
-<?php endif; ?>
+            </article>
 
-</div>
+        <?php endforeach; ?>
 
-<div class="text-end">
+    <?php elseif ($view === 'board'): ?>
 
-<span class="priority <?= priorityClass($t['priority']) ?>">
-<?= e($t['priority']) ?>
-</span>
+        <div class="kanban">
 
-<form method="post" class="mt-2">
+            <?php foreach (statusList() as $s): ?>
 
-<input type="hidden"
-name="task_id"
-value="<?= $t['id'] ?>">
+                <section class="column">
 
-<select name="new_status"
-class="form-select form-select-sm"
-onchange="this.form.submit()">
+                    <h6><?= e($s) ?></h6>
 
-<?php foreach (statusList() as $s): ?>
+                    <div class="dropzone" data-status="<?= e($s) ?>">
 
-<option <?= $t['status'] === $s ? 'selected' : '' ?>>
-<?= e($s) ?>
-</option>
+                        <?php foreach ($tasks as $t): ?>
 
-<?php endforeach; ?>
+                            <?php if ($t['status'] !== $s) continue; ?>
 
-</select>
+                            <article class="task"
+                                     draggable="true"
+                                     data-id="<?= (int)$t['id'] ?>">
 
-<input type="hidden"
-name="quick_status"
-value="1">
+                                <h6>
+                                    <a class="text-reset text-decoration-none"
+                                       href="suacongviec.php?id=<?= (int)$t['id'] ?>">
+                                        <?= e($t['title']) ?>
+                                    </a>
+                                </h6>
 
-</form>
+                                <div class="meta">
+                                    <?= e($t['start_date']) ?>
+                                    ·
+                                    <?= e(substr($t['start_time'], 0, 5)) ?>
+                                </div>
 
-<div class="mt-2">
+                                <span class="priority <?= priorityClass($t['priority']) ?>">
+                                    <?= e($t['priority']) ?>
+                                </span>
 
-<a href="suacongviec.php?id=<?= $t['id'] ?>"
-class="small">Sửa</a>
+                            </article>
 
-·
+                        <?php endforeach; ?>
 
-<a href="xoacongviec.php?id=<?= $t['id'] ?>"
-class="small text-danger"
-onclick="return confirm('Xóa công việc này?')">
-Xóa
-</a>
+                    </div>
 
-</div>
+                </section>
 
-</div>
+            <?php endforeach; ?>
 
-</div>
+        </div>
 
-</article>
+    <?php else: ?>
 
-<?php endforeach; ?>
+        <?php
+        $month = date('Y-m');
+        $first = strtotime($month . '-01');
+        $offset = (int)date('N', $first) - 1;
+        $days = (int)date('t', $first);
+        ?>
 
-<?php elseif ($view === 'board'): ?>
+        <div class="cardx">
 
-<div class="kanban">
+            <div class="d-flex justify-content-between mb-3">
+                <h5><?= e(date('m/Y', $first)) ?></h5>
+                <span class="muted">Lịch theo ngày bắt đầu</span>
+            </div>
 
-<?php foreach (statusList() as $s): ?>
+            <div class="calendar">
 
-<section class="column">
+                <?php foreach (['T2','T3','T4','T5','T6','T7','CN'] as $wd): ?>
+                    <div class="muted fw-bold"><?= $wd ?></div>
+                <?php endforeach; ?>
 
-<h6><?= e($s) ?></h6>
+                <?php for ($i = 0; $i < $offset; $i++): ?>
+                    <div></div>
+                <?php endfor; ?>
 
-<div class="dropzone"
-data-status="<?= e($s) ?>">
+                <?php for ($d = 1; $d <= $days; $d++): ?>
 
-<?php foreach ($tasks as $t): ?>
+                    <?php
+                    $day = $month . '-' .
+                        str_pad((string)$d, 2, '0', STR_PAD_LEFT);
+                    ?>
 
-<?php if ($t['status'] !== $s) continue; ?>
+                    <div class="day">
 
-<article class="task"
-draggable="true"
-data-id="<?= $t['id'] ?>">
+                        <strong><?= $d ?></strong>
 
-<h6>
-<a class="text-reset text-decoration-none"
-href="suacongviec.php?id=<?= $t['id'] ?>">
-<?= e($t['title']) ?>
-</a>
-</h6>
+                        <?php foreach ($tasks as $t): ?>
 
-<div class="meta">
-<?= e($t['start_date']) ?>
-·
-<?= e(substr($t['start_time'], 0, 5)) ?>
-</div>
+                            <?php if ($t['start_date'] === $day): ?>
 
-<span class="priority <?= priorityClass($t['priority']) ?>">
-<?= e($t['priority']) ?>
-</span>
+                                <a class="daytask d-block text-decoration-none"
+                                   href="suacongviec.php?id=<?= (int)$t['id'] ?>">
+                                    <?= e($t['title']) ?>
+                                </a>
 
-</article>
+                            <?php endif; ?>
 
-<?php endforeach; ?>
+                        <?php endforeach; ?>
 
-</div>
+                    </div>
 
-</section>
+                <?php endfor; ?>
 
-<?php endforeach; ?>
+            </div>
 
-</div>
+        </div>
 
-<?php else: ?>
+    <?php endif; ?>
 
-<?php
-
-$month = date('Y-m');
-$first = strtotime($month . '-01');
-$offset = (int)date('N', $first) - 1;
-$days = (int)date('t', $first);
-
-?>
-
-<div class="cardx">
-
-<div class="d-flex justify-content-between mb-3">
-
-<h5><?= e(date('m/Y', $first)) ?></h5>
-
-<span class="muted">Lịch theo ngày bắt đầu</span>
-
-</div>
-
-<div class="calendar">
-
-<?php foreach (['T2','T3','T4','T5','T6','T7','CN'] as $wd): ?>
-
-<div class="muted fw-bold">
-<?= $wd ?>
-</div>
-
-<?php endforeach; ?>
-
-<?php for ($i = 0; $i < $offset; $i++): ?>
-<div></div>
-<?php endfor; ?>
-
-<?php for ($d = 1; $d <= $days; $d++): ?>
-
-<?php
-
-$day = $month . '-' .
-       str_pad((string)$d, 2, '0', STR_PAD_LEFT);
-
-?>
-
-<div class="day">
-
-<strong><?= $d ?></strong>
-
-<?php foreach ($tasks as $t): ?>
-
-<?php if ($t['start_date'] === $day): ?>
-
-<a class="daytask d-block text-decoration-none"
-href="suacongviec.php?id=<?= $t['id'] ?>">
-
-<?= e($t['title']) ?>
-
-</a>
-
-<?php endif; ?>
-
-<?php endforeach; ?>
-
-</div>
-
-<?php endfor; ?>
-
-</div>
-
-</div>
-
-<?php endif; ?>
-
-<footer class="text-center muted small mt-4">
-TASKFLOW · Quản lý công việc cá nhân
-</footer>
+    <footer class="text-center muted small mt-4">
+        TASKFLOW · Quản lý công việc cá nhân
+    </footer>
 
 </main>
-
 </div>
 
 <script>
+// =====================================
+// 1. GIAO DIỆN SÁNG VÀ TỐI
+// =====================================
 
 const dark = localStorage.getItem('darkMode') === 'on';
 
@@ -996,24 +1123,24 @@ if (dark) {
 }
 
 document.getElementById('themeBtn').onclick = () => {
-
     document.body.classList.toggle('dark');
 
     localStorage.setItem(
         'darkMode',
         document.body.classList.contains('dark') ? 'on' : 'off'
     );
-
 };
+
+// =====================================
+// 2. KÉO THẢ KANBAN
+// =====================================
 
 let dragged = null;
 
 document.querySelectorAll('[draggable=true]').forEach(card => {
-
     card.addEventListener('dragstart', () => {
         dragged = card;
     });
-
 });
 
 document.querySelectorAll('.dropzone').forEach(zone => {
@@ -1023,7 +1150,6 @@ document.querySelectorAll('.dropzone').forEach(zone => {
     });
 
     zone.addEventListener('drop', async e => {
-
         e.preventDefault();
 
         if (!dragged) return;
@@ -1040,39 +1166,188 @@ document.querySelectorAll('.dropzone').forEach(zone => {
         });
 
         location.reload();
-
     });
-
 });
 
-const reminders = <?= json_encode(
-    $dueReminders,
-    JSON_UNESCAPED_UNICODE |
-    JSON_HEX_TAG |
-    JSON_HEX_APOS |
-    JSON_HEX_QUOT |
-    JSON_HEX_AMP
-) ?>;
+// =====================================
+// 3. LỜI CHÀO VÀ NHẮC NHỞ GIỌNG NÓI
+// =====================================
 
-if (
-    reminders.length &&
-    localStorage.getItem('voiceReminder') === 'on' &&
-    'speechSynthesis' in window
-) {
+const speakWelcome = <?= json_encode($speakWelcome) ?>;
+const username = <?= json_encode($username, JSON_UNESCAPED_UNICODE) ?>;
 
-    const msg = reminders
-        .map(r => 'Đã đến giờ nhắc công việc ' + r.title)
-        .join('. ');
+const voiceButton = document.getElementById('enableVoiceBtn');
 
-    const u = new SpeechSynthesisUtterance(msg);
+let voiceUnlocked = localStorage.getItem('voiceUnlocked') === 'on';
+let isSpeaking = false;
+let reminderChecking = false;
 
-    u.lang = 'vi-VN';
-    u.rate = 0.88;
-    u.pitch = 0.9;
+function getWelcomeMessage() {
+    const hour = new Date().getHours();
 
-    window.speechSynthesis.speak(u);
+    let greeting = 'Xin chào';
+
+    if (hour >= 5 && hour < 11) {
+        greeting = 'Chào buổi sáng';
+    } else if (hour >= 11 && hour < 13) {
+        greeting = 'Chào buổi trưa';
+    } else if (hour >= 13 && hour < 18) {
+        greeting = 'Chào buổi chiều';
+    } else {
+        greeting = 'Chào buổi tối';
+    }
+
+    return greeting + ' ' + username +
+        '. Chúc bạn có một ngày làm việc hiệu quả.';
 }
 
+function speakText(message, onFinished = null) {
+    if (!('speechSynthesis' in window)) {
+        alert('Trình duyệt không hỗ trợ đọc giọng nói.');
+        return;
+    }
+
+    if (isSpeaking) return;
+
+    window.speechSynthesis.cancel();
+
+    const speech = new SpeechSynthesisUtterance(message);
+
+    speech.lang = 'vi-VN';
+    speech.rate = 0.9;
+    speech.pitch = 1;
+
+    speech.onstart = () => {
+        isSpeaking = true;
+    };
+
+    speech.onend = () => {
+        isSpeaking = false;
+
+        if (onFinished) {
+            onFinished();
+        }
+    };
+
+    speech.onerror = () => {
+        isSpeaking = false;
+    };
+
+    window.speechSynthesis.speak(speech);
+}
+
+// =====================================
+// 4. LẤY LỜI NHẮC ĐẾN GIỜ
+// =====================================
+
+async function checkDueReminders() {
+
+    if (
+        localStorage.getItem('voiceReminder') !== 'on' ||
+        !voiceUnlocked ||
+        isSpeaking ||
+        reminderChecking
+    ) {
+        return;
+    }
+
+    reminderChecking = true;
+
+    try {
+        const response = await fetch('index.php?ajax=due_reminders');
+
+        if (!response.ok) {
+            reminderChecking = false;
+            return;
+        }
+
+        const reminders = await response.json();
+
+        if (!reminders.length) {
+            reminderChecking = false;
+            return;
+        }
+
+        const ids = reminders.map(item => item.id);
+
+        const message = reminders.map(item =>
+            'Đã đến giờ thực hiện công việc: ' + item.title
+        ).join('. ');
+
+        speakText(message, async () => {
+
+            const data = new FormData();
+
+            data.append('action', 'mark_reminders');
+
+            ids.forEach(id => {
+                data.append('ids[]', id);
+            });
+
+            try {
+                await fetch('index.php', {
+                    method: 'POST',
+                    body: data
+                });
+            } catch (error) {
+                console.error('Không cập nhật được lời nhắc:', error);
+            }
+
+            reminderChecking = false;
+        });
+
+    } catch (error) {
+        console.error('Lỗi kiểm tra lời nhắc:', error);
+        reminderChecking = false;
+    }
+}
+
+// =====================================
+// 5. NÚT BẬT ÂM THANH
+// =====================================
+
+voiceButton.addEventListener('click', () => {
+
+    if (!('speechSynthesis' in window)) {
+        alert('Trình duyệt không hỗ trợ giọng nói.');
+        return;
+    }
+
+    voiceUnlocked = true;
+
+    localStorage.setItem('voiceUnlocked', 'on');
+
+    voiceButton.textContent = '✓ Đã bật âm thanh';
+    voiceButton.classList.remove('btn-success');
+    voiceButton.classList.add('btn-outline-success');
+
+    // Nếu vừa đăng nhập thì đọc lời chào
+    if (speakWelcome) {
+        speakText(getWelcomeMessage(), () => {
+            checkDueReminders();
+        });
+    } else {
+        speakText('Âm thanh nhắc nhở đã được bật.', () => {
+            checkDueReminders();
+        });
+    }
+});
+
+// =====================================
+// 6. KIỂM TRA LỜI NHẮC MỖI 30 GIÂY
+// =====================================
+
+if (voiceUnlocked) {
+    voiceButton.textContent = '✓ Đã bật âm thanh';
+    voiceButton.classList.remove('btn-success');
+    voiceButton.classList.add('btn-outline-success');
+}
+
+// Không tự phát lời chào khi trình duyệt chưa cho phép âm thanh.
+// Người dùng bấm nút để nghe lời chào.
+checkDueReminders();
+
+setInterval(checkDueReminders, 30000);
 </script>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
