@@ -34,7 +34,7 @@ function phanLoaiUuTien($title, $description, $tagNames = []) {
     $tuKhoaThap = [
         'giải trí', 'xem phim',
         'nghe nhạc', 'tham khảo',
-        'sắp xếp cá nhân',
+        'sắp xếp ',
         'việc phụ', 'không gấp',
         'dọn dẹp', 'mua sắm'
     ];
