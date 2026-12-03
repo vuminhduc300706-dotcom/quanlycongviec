@@ -11,7 +11,115 @@ $speakWelcome = !empty($_SESSION['speak_welcome']);
 unset($_SESSION['speak_welcome']);
 
 // =====================================
-// 1. AJAX: LẤY LỜI NHẮC ĐẾN GIỜ
+// HÀM TỰ ĐỘNG CẬP NHẬT TRẠNG THÁI
+// =====================================
+
+function capNhatTrangThaiTuDong($conn, $userId) {
+    // Khi đến ngày và giờ bắt đầu: Chưa bắt đầu -> Đang thực hiện
+    $startTask = $conn->prepare("
+        UPDATE tasks
+        SET status = 'Đang thực hiện'
+        WHERE user_id = ?
+          AND status = 'Chưa bắt đầu'
+          AND CONCAT(start_date, ' ', start_time) <= NOW()
+    ");
+
+    $startTask->bind_param("i", $userId);
+    $startTask->execute();
+    $startTask->close();
+
+    // Thời gian tự hoàn thành tính từ ngày + giờ bắt đầu
+    // Cao: 5 tuần; Trung bình: 4 tuần; Thấp: 2 tuần
+    $completionRules = [
+        'Cao' => 5,
+        'Trung bình' => 4,
+        'Thấp' => 2
+    ];
+
+    foreach ($completionRules as $level => $weeks) {
+        $autoComplete = $conn->prepare("
+            UPDATE tasks
+            SET status = 'Đã hoàn thành'
+            WHERE user_id = ?
+              AND priority = ?
+              AND status = 'Đang thực hiện'
+              AND CONCAT(start_date, ' ', start_time)
+                  <= DATE_SUB(NOW(), INTERVAL $weeks WEEK)
+        ");
+
+        $autoComplete->bind_param("is", $userId, $level);
+        $autoComplete->execute();
+        $autoComplete->close();
+    }
+}
+
+// Cập nhật ngay khi mở trang và mỗi lần trình duyệt gọi AJAX
+capNhatTrangThaiTuDong($conn, $userId);
+
+// =====================================
+// XÓA NHIỀU CÔNG VIỆC ĐƯỢC CHỌN
+// =====================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['bulk_delete'])) {
+    $selectedIds = $_POST['task_ids'] ?? [];
+
+    if (is_array($selectedIds)) {
+        $selectedIds = array_values(array_unique(array_filter(
+            array_map('intval', $selectedIds),
+            static fn($id) => $id > 0
+        )));
+
+        foreach ($selectedIds as $taskId) {
+            // Chỉ xóa dữ liệu thuộc tài khoản đang đăng nhập.
+            $checkTask = $conn->prepare("SELECT id FROM tasks WHERE id = ? AND user_id = ? LIMIT 1");
+            $checkTask->bind_param("ii", $taskId, $userId);
+            $checkTask->execute();
+            $ownedTask = $checkTask->get_result()->num_rows > 0;
+            $checkTask->close();
+
+            if (!$ownedTask) {
+                continue;
+            }
+
+            // Xóa dữ liệu liên kết nếu các bảng này tồn tại trong CSDL.
+            foreach (['task_projects', 'task_tags'] as $linkTable) {
+                $tableCheck = $conn->query("SHOW TABLES LIKE '" . $conn->real_escape_string($linkTable) . "'");
+                if ($tableCheck && $tableCheck->num_rows > 0) {
+                    $deleteLinks = $conn->prepare("DELETE FROM `$linkTable` WHERE task_id = ?");
+                    $deleteLinks->bind_param("i", $taskId);
+                    $deleteLinks->execute();
+                    $deleteLinks->close();
+                }
+                if ($tableCheck) { $tableCheck->close(); }
+            }
+
+            $deleteReminders = $conn->prepare("DELETE FROM reminders WHERE task_id = ?");
+            $deleteReminders->bind_param("i", $taskId);
+            $deleteReminders->execute();
+            $deleteReminders->close();
+
+            $deleteTask = $conn->prepare("DELETE FROM tasks WHERE id = ? AND user_id = ?");
+            $deleteTask->bind_param("ii", $taskId, $userId);
+            $deleteTask->execute();
+            $deleteTask->close();
+        }
+    }
+
+    header('Location: index.php?view=list&deleted=1');
+    exit;
+}
+
+// =====================================
+// 1. AJAX: KIỂM TRA TRẠNG THÁI TỰ ĐỘNG
+// =====================================
+
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'update_status') {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(['success' => true]);
+    exit;
+}
+
+// =====================================
+// 2. AJAX: LẤY LỜI NHẮC ĐẾN GIỜ
 // =====================================
 
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'due_reminders') {
@@ -75,50 +183,7 @@ if (
     exit;
 }
 
-// =====================================
-// 3. TỰ ĐỘNG CHUYỂN SANG ĐANG THỰC HIỆN
-// =====================================
-
-$startTask = $conn->prepare("
-    UPDATE tasks
-    SET status = 'Đang thực hiện'
-    WHERE user_id = ?
-      AND status = 'Chưa bắt đầu'
-      AND CONCAT(start_date, ' ', start_time) <= NOW()
-");
-
-$startTask->bind_param("i", $userId);
-$startTask->execute();
-$startTask->close();
-
-// =====================================
-// 4. TỰ ĐỘNG HOÀN THÀNH THEO ƯU TIÊN
-// Cao: 5 tuần
-// Trung bình: 4 tuần
-// Thấp: 2 tuần
-// =====================================
-
-$completionRules = [
-    'Cao' => 5,
-    'Trung bình' => 4,
-    'Thấp' => 2
-];
-
-foreach ($completionRules as $level => $weeks) {
-    $autoComplete = $conn->prepare("
-        UPDATE tasks
-        SET status = 'Đã hoàn thành'
-        WHERE user_id = ?
-          AND priority = ?
-          AND status <> 'Đã hoàn thành'
-          AND CONCAT(start_date, ' ', start_time)
-              <= DATE_SUB(NOW(), INTERVAL $weeks WEEK)
-    ");
-
-    $autoComplete->bind_param("is", $userId, $level);
-    $autoComplete->execute();
-    $autoComplete->close();
-}
+// Trạng thái đã được cập nhật bởi capNhatTrangThaiTuDong() ở đầu file.
 
 // =====================================
 // 5. TẠO LỊCH NHẮC HẰNG TUẦN
@@ -216,7 +281,7 @@ foreach ($taskList as $task) {
 
 $view = $_GET['view'] ?? 'list';
 
-if (!in_array($view, ['list', 'board', 'calendar'], true)) {
+if (!in_array($view, ['list', 'board', 'calendar', 'timeline'], true)) {
     $view = 'list';
 }
 
@@ -342,7 +407,9 @@ $stmt->close();
 
 $c = $conn->prepare("
     SELECT COUNT(*) AS total,
-           SUM(status = 'Đã hoàn thành') AS done
+           COALESCE(SUM(status = 'Chưa bắt đầu'), 0) AS not_started,
+           COALESCE(SUM(status = 'Đang thực hiện'), 0) AS in_progress,
+           COALESCE(SUM(status = 'Đã hoàn thành'), 0) AS done
     FROM tasks
     WHERE user_id = ?
 ");
@@ -355,6 +422,8 @@ $c->close();
 
 $done = (int)($stats['done'] ?? 0);
 $total = (int)($stats['total'] ?? 0);
+$notStarted = (int)($stats['not_started'] ?? 0);
+$inProgress = (int)($stats['in_progress'] ?? 0);
 
 $today = date('Y-m-d');
 
@@ -615,6 +684,32 @@ body {
     overflow-wrap: anywhere;
 }
 
+/* Timeline dạng thanh thời gian */
+.timeline-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.timeline-shell { border:1px solid var(--line); border-radius:14px; background:var(--panel); padding:16px; }
+.timeline-scroll { overflow-x:auto; overflow-y:hidden; border:1px solid var(--line); border-radius:10px; scrollbar-width:thin; }
+.timeline-grid { position:relative; min-width:max-content; --timeline-cell:36px; --timeline-name-width:190px; }
+.timeline-head, .timeline-row { display:grid; grid-template-columns:var(--timeline-name-width, 190px) repeat(var(--timeline-days), var(--timeline-cell, 36px)); min-height:54px; }
+.timeline-head { position:sticky; top:0; z-index:3; background:var(--panel); border-bottom:1px solid var(--line); }
+.timeline-name { position:sticky; left:0; z-index:4; width:var(--timeline-name-width, 190px); padding:10px; background:var(--panel); border-right:1px solid var(--line); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.timeline-head .timeline-name { z-index:5; font-weight:700; }
+.timeline-cell { width:var(--timeline-cell, 36px); text-align:center; padding:9px 0; color:var(--muted); font-size:11px; border-right:1px solid var(--line); }
+.timeline-row { position:relative; border-bottom:1px solid var(--line); align-items:center; }
+.timeline-row .timeline-name { font-size:13px; }
+.timeline-track { grid-column:2 / -1; grid-row:1; display:grid; grid-template-columns:repeat(var(--timeline-days),var(--timeline-cell, 36px)); height:100%; }
+.timeline-track-cell { border-right:1px solid var(--line); height:100%; }
+.timeline-bar { grid-row:1; align-self:center; height:15px; min-width:7px; border-radius:20px; z-index:2; margin:0 3px; position:relative; }
+.timeline-bar.high { background:#2876d8; }
+.timeline-bar.medium { background:#219b68; }
+.timeline-bar.low { background:#e99532; }
+.timeline-today { position:absolute; z-index:3; top:0; bottom:0; width:0; border-left:2px dashed #e34b58; pointer-events:none; }
+.timeline-today-label { position:absolute; top:2px; transform:translateX(-50%); color:#e34b58; background:var(--panel); font-weight:700; font-size:11px; padding:1px 4px; }
+.timeline-slider-wrap { display:flex; align-items:center; gap:10px; margin-top:12px; color:var(--muted); font-size:13px; }
+.timeline-slider-wrap input { flex:1; min-width:100px; }
+.selection-check { width:18px; height:18px; vertical-align:middle; margin-right:7px; }
+.selected-count { color:var(--muted); font-size:13px; }
+@media(max-width:650px) { .timeline-grid { --timeline-cell:32px; --timeline-name-width:145px; } .timeline-head,.timeline-row { grid-template-columns:145px repeat(var(--timeline-days), 32px); } .timeline-name { width:145px; } .timeline-cell { width:32px; } .timeline-track { grid-template-columns:repeat(var(--timeline-days),32px); } }
+
 .empty {
     padding: 40px;
     text-align: center;
@@ -793,7 +888,7 @@ body {
 
         <div class="d-flex gap-2 flex-wrap">
             <button class="btn btn-success" id="enableVoiceBtn">
-                🔊 Bật âm thanh
+                🔊 Bật âm thanh nếu chưa nghe được
             </button>
 
             <button class="btn btn-outline-secondary" id="themeBtn">
@@ -884,11 +979,26 @@ body {
             <a class="<?= $view === 'calendar' ? 'active' : '' ?>" href="?view=calendar">
                 ▣ Lịch
             </a>
+            <a class="<?= $view === 'timeline' ? 'active' : '' ?>" href="?view=timeline&period=week">
+                ▤ Timeline
+            </a>
         </div>
 
-        <a href="congviec.php" class="btn btn-primary">
-            ＋ Thêm công việc
-        </a>
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <?php if ($view === 'list'): ?>
+                <div class="d-flex flex-column align-items-start">
+                    <button type="button" class="btn btn-outline-primary" id="selectAllBtn">☑ Chọn tất cả</button>
+                    <form method="POST" id="bulkDeleteForm" class="mt-1" style="display:none;">
+                        <div id="bulkDeleteIds"></div>
+                        <button type="submit" name="bulk_delete" value="1" class="btn btn-link text-danger p-0 small text-decoration-none" id="bulkDeleteBtn">Xóa tất cả</button>
+                    </form>
+                </div>
+                <span class="selected-count" id="selectedCount">0 đã chọn</span>
+            <?php endif; ?>
+            <a href="congviec.php" class="btn btn-primary">
+                ＋ Thêm công việc
+            </a>
+        </div>
 
     </div>
 
@@ -917,6 +1027,7 @@ body {
                     <div class="flex-grow-1">
 
                         <h6>
+                            <input class="selection-check task-select" type="checkbox" value="<?= (int)$t['id'] ?>" aria-label="Chọn công việc <?= e($t['title']) ?>">
                             <a class="text-decoration-none text-reset"
                                href="suacongviec.php?id=<?= (int)$t['id'] ?>">
                                 <?= e($t['title']) ?>
@@ -1042,6 +1153,130 @@ body {
 
             <?php endforeach; ?>
 
+        </div>
+
+    <?php elseif ($view === 'timeline'): ?>
+
+        <?php
+        $timelinePeriod = $_GET['period'] ?? 'week';
+        if (!in_array($timelinePeriod, ['week', 'month', 'year'], true)) $timelinePeriod = 'week';
+        $timelineOffset = max(-120, min(120, (int)($_GET['offset'] ?? 0)));
+        $baseDate = new DateTime('today');
+        if ($timelinePeriod === 'week') {
+            $baseDate->modify(($timelineOffset >= 0 ? '+' : '') . ($timelineOffset * 7) . ' days');
+            $rangeStart = clone $baseDate;
+            $rangeStart->modify('monday this week');
+            $rangeEnd = clone $rangeStart;
+            $rangeEnd->modify('+6 days');
+            $timelineDays = 7;
+            $stepDays = 1;
+        } elseif ($timelinePeriod === 'month') {
+            $baseDate->modify(($timelineOffset >= 0 ? '+' : '') . $timelineOffset . ' months');
+            $rangeStart = new DateTime($baseDate->format('Y-m-01'));
+            $rangeEnd = clone $rangeStart;
+            $rangeEnd->modify('last day of this month');
+            $timelineDays = (int)$rangeEnd->format('j');
+            $stepDays = 1;
+        } else {
+            $baseDate->modify(($timelineOffset >= 0 ? '+' : '') . $timelineOffset . ' years');
+            $rangeStart = new DateTime($baseDate->format('Y-01-01'));
+            $rangeEnd = new DateTime($baseDate->format('Y-12-31'));
+            $timelineDays = 365 + (int)$baseDate->format('L');
+            $stepDays = 1;
+        }
+        $rangeStartString = $rangeStart->format('Y-m-d');
+        $rangeEndString = $rangeEnd->format('Y-m-d');
+        $prevOffset = $timelineOffset - 1;
+        $nextOffset = $timelineOffset + 1;
+        $periodLabel = $timelinePeriod === 'week'
+            ? 'Tuần ' . $rangeStart->format('d/m') . ' – ' . $rangeEnd->format('d/m/Y')
+            : ($timelinePeriod === 'month' ? $rangeStart->format('m/Y') : $rangeStart->format('Y'));
+        $daysInRange = (int)$rangeStart->diff($rangeEnd)->days + 1;
+        ?>
+
+        <div class="timeline-shell">
+            <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mb-3">
+                <div>
+                    <h5 class="mb-1">Tiến độ công việc</h5>
+                    <div class="muted small">Dạng thanh thời gian · Vạch đỏ là ngày hôm nay</div>
+                </div>
+                <div class="timeline-controls">
+                    <a class="btn btn-sm btn-outline-secondary" href="?view=timeline&period=<?= e($timelinePeriod) ?>&offset=<?= $prevOffset ?>">‹ Trước</a>
+                    <strong><?= e($periodLabel) ?></strong>
+                    <a class="btn btn-sm btn-outline-secondary" href="?view=timeline&period=<?= e($timelinePeriod) ?>&offset=<?= $nextOffset ?>">Sau ›</a>
+                    <a class="btn btn-sm btn-outline-primary" href="?view=timeline&period=<?= e($timelinePeriod) ?>&offset=0">Hôm nay</a>
+                </div>
+            </div>
+
+            <div class="tabs mb-3">
+                <a class="<?= $timelinePeriod === 'week' ? 'active' : '' ?>" href="?view=timeline&period=week">Tuần</a>
+                <a class="<?= $timelinePeriod === 'month' ? 'active' : '' ?>" href="?view=timeline&period=month">Tháng</a>
+                <a class="<?= $timelinePeriod === 'year' ? 'active' : '' ?>" href="?view=timeline&period=year">Năm</a>
+            </div>
+
+            <div class="timeline-scroll" id="timelineScroll">
+                <div class="timeline-grid" id="timelineGrid" style="--timeline-days:<?= $daysInRange ?>">
+                    <div class="timeline-head">
+                        <div class="timeline-name">Công việc</div>
+                        <?php
+                        $cursor = clone $rangeStart;
+                        for ($i = 0; $i < $daysInRange; $i++):
+                            $showTick = $timelinePeriod === 'week'
+                                || ($timelinePeriod === 'month' && ($i === 0 || $cursor->format('N') === '1' || $cursor->format('j') % 5 === 0))
+                                || ($timelinePeriod === 'year' && $cursor->format('j') === '1');
+                        ?>
+                            <div class="timeline-cell" title="<?= e($cursor->format('d/m/Y')) ?>"><?= $showTick ? e($timelinePeriod === 'year' ? $cursor->format('M') : $cursor->format('j')) : '' ?></div>
+                        <?php $cursor->modify('+1 day'); endfor; ?>
+                    </div>
+
+                    <?php
+                    $todayPosition = null;
+                    if ($today >= $rangeStartString && $today <= $rangeEndString) {
+                        $todayPosition = (int)$rangeStart->diff(new DateTime($today))->days;
+                    }
+                    ?>
+
+                    <?php if (!$tasks): ?>
+                        <div class="empty">Chưa có công việc để hiển thị trên Timeline.</div>
+                    <?php else: ?>
+                        <?php foreach ($tasks as $t): ?>
+                            <?php
+                            $taskStart = new DateTime($t['start_date']);
+                            $taskEnd = !empty($t['deadline']) ? new DateTime(substr($t['deadline'], 0, 10)) : clone $taskStart;
+                            if ($taskEnd < $taskStart) $taskEnd = clone $taskStart;
+                            if ($taskEnd < $rangeStart || $taskStart > $rangeEnd) continue;
+                            $visibleStart = $taskStart < $rangeStart ? clone $rangeStart : clone $taskStart;
+                            $visibleEnd = $taskEnd > $rangeEnd ? clone $rangeEnd : clone $taskEnd;
+                            $startColumn = (int)$rangeStart->diff($visibleStart)->days + 1;
+                            $endColumn = (int)$rangeStart->diff($visibleEnd)->days + 2;
+                            $barClass = priorityClass($t['priority']);
+                            ?>
+                            <div class="timeline-row" style="--timeline-days:<?= $daysInRange ?>">
+                                <div class="timeline-name" title="<?= e($t['title']) ?>">
+                                    <a class="text-reset text-decoration-none" href="suacongviec.php?id=<?= (int)$t['id'] ?>"><?= e($t['title']) ?></a>
+                                </div>
+                                <div class="timeline-track">
+                                    <?php for ($i = 0; $i < $daysInRange; $i++): ?><div class="timeline-track-cell"></div><?php endfor; ?>
+                                    <a class="timeline-bar <?= e($barClass) ?>" style="grid-column:<?= $startColumn ?> / <?= $endColumn ?>" href="suacongviec.php?id=<?= (int)$t['id'] ?>" title="<?= e($t['title']) ?> · <?= e($t['priority']) ?>" aria-label="<?= e($t['title']) ?>"></a>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+
+                    <?php if ($todayPosition !== null): ?>
+                        <div class="timeline-today" style="left:calc(var(--timeline-name-width, 190px) + <?= $todayPosition ?> * var(--timeline-cell, 36px) + var(--timeline-cell, 36px) / 2)">
+                            <span class="timeline-today-label"><?= (int)date('j') ?></span>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <div class="timeline-slider-wrap">
+                <span>◀</span>
+                <input type="range" min="0" max="100" value="0" id="timelineSlider" aria-label="Cuộn ngang dòng thời gian">
+                <span>▶</span>
+            </div>
+            <div class="small muted mt-2">Màu xanh dương: ưu tiên cao · Xanh lá: trung bình · Cam: thấp. Kéo thanh trượt để xem các mốc thời gian.</div>
         </div>
 
     <?php else: ?>
@@ -1170,17 +1405,94 @@ document.querySelectorAll('.dropzone').forEach(zone => {
 });
 
 // =====================================
+// CHỌN TẤT CẢ CÔNG VIỆC TRONG DANH SÁCH
+// =====================================
+const selectAllBtn = document.getElementById('selectAllBtn');
+const taskChecks = Array.from(document.querySelectorAll('.task-select'));
+const selectedCount = document.getElementById('selectedCount');
+const bulkDeleteForm = document.getElementById('bulkDeleteForm');
+const bulkDeleteIds = document.getElementById('bulkDeleteIds');
+
+function updateSelectedCount() {
+    const selected = taskChecks.filter(item => item.checked);
+    const count = selected.length;
+
+    if (selectedCount) selectedCount.textContent = count + ' đã chọn';
+    if (selectAllBtn) {
+        selectAllBtn.textContent = count === taskChecks.length && count > 0
+            ? '☐ Bỏ chọn tất cả'
+            : '☑ Chọn tất cả';
+    }
+
+    // Chỉ hiện dòng "Xóa tất cả" khi có ít nhất một công việc được chọn.
+    if (bulkDeleteForm) {
+        bulkDeleteForm.style.display = count > 0 ? 'block' : 'none';
+        bulkDeleteIds.innerHTML = '';
+        selected.forEach(item => {
+            const hidden = document.createElement('input');
+            hidden.type = 'hidden';
+            hidden.name = 'task_ids[]';
+            hidden.value = item.value;
+            bulkDeleteIds.appendChild(hidden);
+        });
+    }
+}
+
+if (selectAllBtn) {
+    selectAllBtn.addEventListener('click', () => {
+        const shouldSelect = taskChecks.some(item => !item.checked);
+        taskChecks.forEach(item => item.checked = shouldSelect);
+        updateSelectedCount();
+    });
+}
+
+if (bulkDeleteForm) {
+    bulkDeleteForm.addEventListener('submit', event => {
+        const count = taskChecks.filter(item => item.checked).length;
+        if (count === 0 || !confirm('Bạn có chắc chắn muốn xóa ' + count + ' công việc đã chọn không?')) {
+            event.preventDefault();
+        }
+    });
+}
+
+taskChecks.forEach(item => item.addEventListener('change', updateSelectedCount));
+updateSelectedCount();
+
+// Thanh trượt ngang đồng bộ với vùng Timeline
+const timelineScroll = document.getElementById('timelineScroll');
+const timelineSlider = document.getElementById('timelineSlider');
+if (timelineScroll && timelineSlider) {
+    const syncSlider = () => {
+        const max = Math.max(0, timelineScroll.scrollWidth - timelineScroll.clientWidth);
+        timelineSlider.max = max;
+        timelineSlider.value = timelineScroll.scrollLeft;
+    };
+    timelineSlider.addEventListener('input', () => {
+        timelineScroll.scrollLeft = Number(timelineSlider.value);
+    });
+    timelineScroll.addEventListener('scroll', () => {
+        timelineSlider.value = timelineScroll.scrollLeft;
+    });
+    window.addEventListener('resize', syncSlider);
+    syncSlider();
+}
+
+// =====================================
 // 3. LỜI CHÀO VÀ NHẮC NHỞ GIỌNG NÓI
 // =====================================
 
 const speakWelcome = <?= json_encode($speakWelcome) ?>;
-const username = <?= json_encode($username, JSON_UNESCAPED_UNICODE) ?>;
+const totalTasks = <?= (int)$total ?>;
+const notStartedTasks = <?= (int)$notStarted ?>;
+const inProgressTasks = <?= (int)$inProgress ?>;
+const completedTasks = <?= (int)$done ?>;
 
 const voiceButton = document.getElementById('enableVoiceBtn');
 
 let voiceUnlocked = localStorage.getItem('voiceUnlocked') === 'on';
 let isSpeaking = false;
 let reminderChecking = false;
+let welcomeStarted = false;
 
 function getWelcomeMessage() {
     const hour = new Date().getHours();
@@ -1188,22 +1500,33 @@ function getWelcomeMessage() {
     let greeting = 'Xin chào';
 
     if (hour >= 5 && hour < 11) {
-        greeting = 'Chào buổi sáng';
+        greeting = 'Chào buổi sáng!';
     } else if (hour >= 11 && hour < 13) {
-        greeting = 'Chào buổi trưa';
+        greeting = 'Chào buổi trưa!';
     } else if (hour >= 13 && hour < 18) {
-        greeting = 'Chào buổi chiều';
+        greeting = 'Chào buổi chiều!';
     } else {
-        greeting = 'Chào buổi tối';
+        greeting = 'Chào buổi tối!';
     }
 
-    return greeting + ' ' + username +
-        '. Chúc bạn có một ngày làm việc hiệu quả.';
+    return greeting +
+        ' Tổng số ' + totalTasks + ' công việc. Trong đó có ' +
+        notStartedTasks + ' công việc chưa bắt đầu, ' +
+        inProgressTasks + ' công việc đang thực hiện và ' +
+        completedTasks + ' công việc đã hoàn thành.';
 }
 
-function speakText(message, onFinished = null) {
+function updateVoiceButton() {
+    if (voiceUnlocked) {
+        voiceButton.textContent = '✓ Đã bật âm thanh';
+        voiceButton.classList.remove('btn-success');
+        voiceButton.classList.add('btn-outline-success');
+    }
+}
+
+function speakText(message, onFinished = null, onError = null) {
     if (!('speechSynthesis' in window)) {
-        alert('Trình duyệt không hỗ trợ đọc giọng nói.');
+        if (onError) onError();
         return;
     }
 
@@ -1212,36 +1535,55 @@ function speakText(message, onFinished = null) {
     window.speechSynthesis.cancel();
 
     const speech = new SpeechSynthesisUtterance(message);
-
     speech.lang = 'vi-VN';
     speech.rate = 0.9;
     speech.pitch = 1;
+    const availableVoices = window.speechSynthesis.getVoices();
+    const vietnameseVoice = availableVoices.find(voice => /^vi(-|_)/i.test(voice.lang));
+    if (vietnameseVoice) speech.voice = vietnameseVoice;
 
     speech.onstart = () => {
         isSpeaking = true;
+        if (speakWelcome && message === getWelcomeMessage()) {
+            welcomeStarted = true;
+        }
+        voiceUnlocked = true;
+        localStorage.setItem('voiceUnlocked', 'on');
+        updateVoiceButton();
     };
 
     speech.onend = () => {
         isSpeaking = false;
-
-        if (onFinished) {
-            onFinished();
-        }
+        if (onFinished) onFinished();
     };
 
     speech.onerror = () => {
         isSpeaking = false;
+        if (onError) onError();
     };
 
     window.speechSynthesis.speak(speech);
 }
 
 // =====================================
-// 4. LẤY LỜI NHẮC ĐẾN GIỜ
+// 4. KIỂM TRA VÀ CẬP NHẬT TRẠNG THÁI
+// =====================================
+
+async function updateAutomaticStatuses() {
+    try {
+        await fetch('index.php?ajax=update_status', {
+            cache: 'no-store'
+        });
+    } catch (error) {
+        console.error('Không kiểm tra được trạng thái công việc:', error);
+    }
+}
+
+// =====================================
+// 5. LẤY LỜI NHẮC ĐẾN GIỜ
 // =====================================
 
 async function checkDueReminders() {
-
     if (
         localStorage.getItem('voiceReminder') !== 'on' ||
         !voiceUnlocked ||
@@ -1254,7 +1596,9 @@ async function checkDueReminders() {
     reminderChecking = true;
 
     try {
-        const response = await fetch('index.php?ajax=due_reminders');
+        const response = await fetch('index.php?ajax=due_reminders', {
+            cache: 'no-store'
+        });
 
         if (!response.ok) {
             reminderChecking = false;
@@ -1269,15 +1613,12 @@ async function checkDueReminders() {
         }
 
         const ids = reminders.map(item => item.id);
-
         const message = reminders.map(item =>
             'Đã đến giờ thực hiện công việc: ' + item.title
         ).join('. ');
 
         speakText(message, async () => {
-
             const data = new FormData();
-
             data.append('action', 'mark_reminders');
 
             ids.forEach(id => {
@@ -1294,6 +1635,8 @@ async function checkDueReminders() {
             }
 
             reminderChecking = false;
+        }, () => {
+            reminderChecking = false;
         });
 
     } catch (error) {
@@ -1303,26 +1646,22 @@ async function checkDueReminders() {
 }
 
 // =====================================
-// 5. NÚT BẬT ÂM THANH
+// 6. NÚT BẬT ÂM THANH DỰ PHÒNG
 // =====================================
 
 voiceButton.addEventListener('click', () => {
-
     if (!('speechSynthesis' in window)) {
         alert('Trình duyệt không hỗ trợ giọng nói.');
         return;
     }
 
     voiceUnlocked = true;
-
     localStorage.setItem('voiceUnlocked', 'on');
+    localStorage.setItem('voiceReminder', 'on');
+    updateVoiceButton();
 
-    voiceButton.textContent = '✓ Đã bật âm thanh';
-    voiceButton.classList.remove('btn-success');
-    voiceButton.classList.add('btn-outline-success');
-
-    // Nếu vừa đăng nhập thì đọc lời chào
-    if (speakWelcome) {
+    // Nếu lời chào tự động chưa phát được thì đọc lại sau cú nhấp.
+    if (speakWelcome && !welcomeStarted) {
         speakText(getWelcomeMessage(), () => {
             checkDueReminders();
         });
@@ -1334,20 +1673,42 @@ voiceButton.addEventListener('click', () => {
 });
 
 // =====================================
-// 6. KIỂM TRA LỜI NHẮC MỖI 30 GIÂY
+// 7. TỰ ĐỘNG ĐỌC SAU KHI ĐĂNG NHẬP
 // =====================================
 
-if (voiceUnlocked) {
-    voiceButton.textContent = '✓ Đã bật âm thanh';
-    voiceButton.classList.remove('btn-success');
-    voiceButton.classList.add('btn-outline-success');
+updateVoiceButton();
+
+// Thử phát lời chào ngay khi trang chủ tải xong.
+// Nếu trình duyệt chặn tự phát âm thanh, nút dự phòng vẫn cho phép người dùng bật.
+if (speakWelcome) {
+    speakText(getWelcomeMessage(), () => {
+        checkDueReminders();
+    }, () => {
+        console.info('Trình duyệt đang chặn tự phát âm thanh; có thể dùng nút bật âm thanh.');
+    });
+
+    // Đánh dấu đã thử lời chào; nếu speech thực sự bắt đầu, welcomeStarted được cập nhật ở onstart.
 }
 
-// Không tự phát lời chào khi trình duyệt chưa cho phép âm thanh.
-// Người dùng bấm nút để nghe lời chào.
+// =====================================
+// 8. KIỂM TRA ĐỊNH KỲ MỖI 30 GIÂY
+// =====================================
+
+updateAutomaticStatuses();
 checkDueReminders();
 
+setInterval(updateAutomaticStatuses, 30000);
 setInterval(checkDueReminders, 30000);
+
+// Đăng ký Service Worker để lưu tài nguyên giao diện tĩnh.
+// PHP/MySQL vẫn cần Apache và MySQL của XAMPP đang chạy.
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch(error => {
+            console.warn('Chưa đăng ký được Service Worker:', error);
+        });
+    });
+}
 </script>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
