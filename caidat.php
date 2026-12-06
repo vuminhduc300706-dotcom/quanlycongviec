@@ -4,293 +4,255 @@ require_once "config.php";
 kiemTraDangNhap();
 
 $userId = currentUserId();
+$error = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
 
     if ($action === 'add_project') {
-        $name = trim($_POST['project_name'] ?? '');
+        $name = trim($_POST['name'] ?? '');
+        $color = $_POST['color'] ?? '#64748b';
 
         if ($name !== '') {
-            $s = $conn->prepare("INSERT INTO projects(user_id, name) VALUES(?, ?)");
-            $s->bind_param("is", $userId, $name);
-            $s->execute();
-            $s->close();
+            $stmt = $conn->prepare(
+                "INSERT INTO projects (user_id, name, color) VALUES (?, ?, ?)"
+            );
+            $stmt->bind_param("iss", $userId, $name, $color);
+            $stmt->execute();
+            $stmt->close();
+
             thongBao('success', 'Đã thêm dự án.');
+            redirectHome();
         }
     }
 
     if ($action === 'add_tag') {
-        $name = trim($_POST['tag_name'] ?? '');
+        $name = trim($_POST['name'] ?? '');
+        $color = $_POST['color'] ?? '#0d6efd';
 
         if ($name !== '') {
-            $s = $conn->prepare("INSERT INTO tags(user_id, name) VALUES(?, ?)");
-            $s->bind_param("is", $userId, $name);
-            $s->execute();
-            $s->close();
+            $stmt = $conn->prepare(
+                "INSERT INTO tags (user_id, name, color) VALUES (?, ?, ?)"
+            );
+            $stmt->bind_param("iss", $userId, $name, $color);
+            $stmt->execute();
+            $stmt->close();
+
             thongBao('success', 'Đã thêm nhãn.');
+            redirectHome();
         }
     }
 
     if ($action === 'delete_project') {
         $id = (int)($_POST['id'] ?? 0);
-        $s = $conn->prepare("DELETE FROM projects WHERE id=? AND user_id=?");
-        $s->bind_param("ii", $id, $userId);
-        $s->execute();
-        $s->close();
+
+        $stmt = $conn->prepare(
+            "DELETE tp FROM task_projects tp
+             INNER JOIN projects p ON p.id = tp.project_id
+             WHERE p.id = ? AND p.user_id = ?"
+        );
+        $stmt->bind_param("ii", $id, $userId);
+        $stmt->execute();
+        $stmt->close();
+
+        $stmt = $conn->prepare(
+            "DELETE FROM projects WHERE id = ? AND user_id = ?"
+        );
+        $stmt->bind_param("ii", $id, $userId);
+        $stmt->execute();
+        $stmt->close();
+
         thongBao('success', 'Đã xóa dự án.');
+        redirectHome();
     }
 
     if ($action === 'delete_tag') {
         $id = (int)($_POST['id'] ?? 0);
-        $s = $conn->prepare("DELETE FROM tags WHERE id=? AND user_id=?");
-        $s->bind_param("ii", $id, $userId);
-        $s->execute();
-        $s->close();
-        thongBao('success', 'Đã xóa nhãn.');
-    }
 
-    header("Location: caidat.php");
-    exit;
+        $stmt = $conn->prepare(
+            "DELETE tt FROM task_tags tt
+             INNER JOIN tags t ON t.id = tt.tag_id
+             WHERE t.id = ? AND t.user_id = ?"
+        );
+        $stmt->bind_param("ii", $id, $userId);
+        $stmt->execute();
+        $stmt->close();
+
+        $stmt = $conn->prepare(
+            "DELETE FROM tags WHERE id = ? AND user_id = ?"
+        );
+        $stmt->bind_param("ii", $id, $userId);
+        $stmt->execute();
+        $stmt->close();
+
+        thongBao('success', 'Đã xóa nhãn.');
+        redirectHome();
+    }
 }
 
-$p = $conn->prepare("SELECT * FROM projects WHERE user_id=? ORDER BY name");
-$p->bind_param("i", $userId);
-$p->execute();
-$projects = $p->get_result()->fetch_all(MYSQLI_ASSOC);
-$p->close();
+$stmt = $conn->prepare("SELECT * FROM projects WHERE user_id = ? ORDER BY name");
+$stmt->bind_param("i", $userId);
+$stmt->execute();
+$projects = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+$stmt->close();
 
-$t = $conn->prepare("SELECT * FROM tags WHERE user_id=? ORDER BY name");
-$t->bind_param("i", $userId);
-$t->execute();
-$tags = $t->get_result()->fetch_all(MYSQLI_ASSOC);
-$t->close();
+$stmt = $conn->prepare("SELECT * FROM tags WHERE user_id = ? ORDER BY name");
+$stmt->bind_param("i", $userId);
+$stmt->execute();
+$tags = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+$stmt->close();
 ?>
 <!DOCTYPE html>
 <html lang="vi">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cài đặt TASKFLOW</title>
-<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-
-<style>
-body {
-    background: #f5f7fb;
-    color: #172033;
-    font-family: Arial, sans-serif;
-}
-.wrap {
-    max-width: 900px;
-    margin: 30px auto;
-    padding: 0 15px;
-}
-.panel {
-    background: white;
-    border-radius: 16px;
-    padding: 24px;
-    margin-bottom: 18px;
-    box-shadow: 0 3px 15px #00000008;
-}
-.dark {
-    background: #111827;
-    color: #e5e7eb;
-}
-.dark .panel {
-    background: #1f2937;
-    color: #e5e7eb;
-}
-.dark .form-control {
-    background: #374151;
-    color: white;
-    border-color: #4b5563;
-}
-.dark .form-control::placeholder {
-    color: #cbd5e1;
-}
-.account-link {
-    display: block;
-    padding: 12px 0;
-    text-decoration: none;
-    border-bottom: 1px solid #e5e7eb;
-}
-.account-link:last-child {
-    border-bottom: none;
-}
-.delete-account {
-    color: #dc2626;
-    font-weight: bold;
-}
-</style>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cài đặt - TASKFLOW</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 </head>
-
-<body>
-<main class="wrap">
-
-    <div class="d-flex justify-content-between align-items-center mb-3">
-        <h3>Cài đặt</h3>
-        <a href="index.php" class="btn btn-light">← Trang chủ</a>
+<body class="bg-light">
+<div class="container py-4">
+    <div class="d-flex justify-content-between mb-4">
+        <h3>Tùy chỉnh TASKFLOW</h3>
+        <a href="index.php" class="btn btn-outline-primary">Quay lại</a>
     </div>
 
     <?php hienThongBao(); ?>
 
-    <section class="panel">
-        <h5>Giao diện và giọng đọc</h5>
+    <div class="row g-4">
+        <div class="col-md-6">
+            <div class="card p-3">
+                <h5>Giao diện</h5>
+                <button type="button" class="btn btn-outline-secondary mb-3" id="darkModeButton">
+                    Đổi giao diện sáng/tối
+                </button>
 
-        <div class="form-check form-switch mb-3">
-            <input class="form-check-input" type="checkbox" id="darkToggle">
-            <label class="form-check-label" for="darkToggle">
-                Chế độ tối
-            </label>
+                <h5>Âm thanh nhắc nhở</h5>
+                <button type="button" class="btn btn-outline-primary" id="voiceButton">
+                    Bật/tắt âm thanh
+                </button>
+
+                <button type="button" class="btn btn-outline-secondary mt-2" id="testVoice">
+                    Nghe thử giọng đọc
+                </button>
+                <p class="small text-muted mt-2" id="voiceStatus"></p>
+            </div>
         </div>
 
-        <div class="form-check form-switch mb-3">
-            <input class="form-check-input" type="checkbox" id="voiceToggle">
-            <label class="form-check-label" for="voiceToggle">
-                Bật nhắc nhở bằng giọng nói
-            </label>
+        <div class="col-md-6">
+            <div class="card p-3">
+                <h5>Thêm dự án</h5>
+                <form method="POST">
+                    <input type="hidden" name="action" value="add_project">
+                    <input class="form-control mb-2" name="name" placeholder="Tên dự án" required>
+                    <input class="form-control form-control-color mb-2" type="color" name="color" value="#64748b">
+                    <button class="btn btn-primary">Thêm dự án</button>
+                </form>
+
+                <hr>
+                <?php foreach ($projects as $project): ?>
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span>
+                            <span style="color:<?= e($project['color']) ?>">●</span>
+                            <?= e($project['name']) ?>
+                        </span>
+                        <form method="POST" onsubmit="return confirm('Xóa dự án này?')">
+                            <input type="hidden" name="action" value="delete_project">
+                            <input type="hidden" name="id" value="<?= (int)$project['id'] ?>">
+                            <button class="btn btn-sm btn-outline-danger">Xóa</button>
+                        </form>
+                    </div>
+                <?php endforeach; ?>
+            </div>
         </div>
 
-        <button type="button" class="btn btn-success" id="testVoice">
-            🔊 Nghe thử giọng nói
-        </button>
-
-        <p class="small text-muted mt-3 mb-0">
-            Nếu chưa nghe được, hãy bấm nút nghe thử để cho phép trình duyệt phát âm thanh.
-        </p>
-    </section>
-
-    <section class="panel">
-        <h5>Quản lý dự án</h5>
-
-        <form method="post" class="d-flex gap-2 mb-3">
-            <input type="hidden" name="action" value="add_project">
-            <input class="form-control" name="project_name"
-                   placeholder="Tên dự án mới" required>
-            <button class="btn btn-primary">Thêm</button>
-        </form>
-
-        <?php foreach ($projects as $x): ?>
-            <div class="d-flex justify-content-between border-bottom py-2">
-                <?= e($x['name']) ?>
-
-                <form method="post">
-                    <input type="hidden" name="action" value="delete_project">
-                    <input type="hidden" name="id" value="<?= (int)$x['id'] ?>">
-                    <button class="btn btn-sm btn-outline-danger"
-                            onclick="return confirm('Xóa dự án này?')">
-                        Xóa
-                    </button>
+        <div class="col-md-6">
+            <div class="card p-3">
+                <h5>Thêm nhãn</h5>
+                <form method="POST">
+                    <input type="hidden" name="action" value="add_tag">
+                    <input class="form-control mb-2" name="name" placeholder="Tên nhãn" required>
+                    <input class="form-control form-control-color mb-2" type="color" name="color" value="#0d6efd">
+                    <button class="btn btn-primary">Thêm nhãn</button>
                 </form>
+
+                <hr>
+                <?php foreach ($tags as $tag): ?>
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span>
+                            <span style="color:<?= e($tag['color']) ?>">●</span>
+                            <?= e($tag['name']) ?>
+                        </span>
+                        <form method="POST" onsubmit="return confirm('Xóa nhãn này?')">
+                            <input type="hidden" name="action" value="delete_tag">
+                            <input type="hidden" name="id" value="<?= (int)$tag['id'] ?>">
+                            <button class="btn btn-sm btn-outline-danger">Xóa</button>
+                        </form>
+                    </div>
+                <?php endforeach; ?>
             </div>
-        <?php endforeach; ?>
-    </section>
+        </div>
 
-    <section class="panel">
-        <h5>Quản lý nhãn</h5>
-
-        <form method="post" class="d-flex gap-2 mb-3">
-            <input type="hidden" name="action" value="add_tag">
-            <input class="form-control" name="tag_name"
-                   placeholder="Tên nhãn mới" required>
-            <button class="btn btn-primary">Thêm</button>
-        </form>
-
-        <?php foreach ($tags as $x): ?>
-            <div class="d-flex justify-content-between border-bottom py-2">
-                <?= e($x['name']) ?>
-
-                <form method="post">
-                    <input type="hidden" name="action" value="delete_tag">
-                    <input type="hidden" name="id" value="<?= (int)$x['id'] ?>">
-                    <button class="btn btn-sm btn-outline-danger"
-                            onclick="return confirm('Xóa nhãn này?')">
-                        Xóa
-                    </button>
-                </form>
+        <div class="col-md-6">
+            <div class="card p-3">
+                <h5>Tài khoản</h5>
+                <a href="taikhoan.php" class="btn btn-outline-primary mb-2">Thông tin tài khoản</a>
+                <a href="xoataikhoan.php" class="btn btn-outline-danger">Xóa tài khoản</a>
             </div>
-        <?php endforeach; ?>
-    </section>
-
-    <section class="panel">
-        <h5>Quản lý tài khoản</h5>
-
-        <a href="taikhoan.php" class="account-link">
-            👤 Quản lý tài khoản
-        </a>
-
-        <a href="dangxuat.php" class="account-link">
-            🚪 Đăng xuất
-        </a>
-
-        <a href="xoataikhoan.php" class="account-link delete-account"
-           onclick="return confirm('Bạn muốn chuyển đến trang xóa tài khoản?')">
-            🗑️ Xóa tài khoản
-        </a>
-    </section>
-
-</main>
+        </div>
+    </div>
+</div>
 
 <script>
-const voiceToggle = document.getElementById('voiceToggle');
-const darkToggle = document.getElementById('darkToggle');
-const testVoice = document.getElementById('testVoice');
+const voiceButton = document.getElementById('voiceButton');
+const statusText = document.getElementById('voiceStatus');
 
-voiceToggle.checked = localStorage.getItem('voiceReminder') === 'on';
-darkToggle.checked = localStorage.getItem('darkMode') === 'on';
-
-if (darkToggle.checked) {
-    document.body.classList.add('dark');
+function updateVoiceSetting() {
+    const enabled = localStorage.getItem('voiceReminder') !== 'off';
+    voiceButton.textContent = enabled ? '🔊 Đang bật âm thanh' : '🔇 Đang tắt âm thanh';
+    statusText.textContent = enabled ? 'Nhắc nhở bằng giọng nói đang bật.' : 'Nhắc nhở bằng giọng nói đang tắt.';
 }
 
-voiceToggle.addEventListener('change', () => {
-    localStorage.setItem(
-        'voiceReminder',
-        voiceToggle.checked ? 'on' : 'off'
-    );
-
-    if (!voiceToggle.checked && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-    }
+voiceButton.addEventListener('click', () => {
+    const enabled = localStorage.getItem('voiceReminder') !== 'off';
+    localStorage.setItem('voiceReminder', enabled ? 'off' : 'on');
+    updateVoiceSetting();
 });
 
-testVoice.addEventListener('click', () => {
+document.getElementById('testVoice').addEventListener('click', () => {
     if (!('speechSynthesis' in window)) {
-        alert('Trình duyệt không hỗ trợ giọng nói.');
+        alert('Trình duyệt không hỗ trợ giọng đọc.');
         return;
     }
 
-    localStorage.setItem('voiceUnlocked', 'on');
+    localStorage.setItem('voiceReminder', 'on');
+    updateVoiceSetting();
 
-    const speech = new SpeechSynthesisUtterance(
-        'Xin chào. Hệ thống TASKFLOW đã sẵn sàng nhắc nhở công việc cho bạn.'
+    const utterance = new SpeechSynthesisUtterance(
+        'Xin chào! Đây là giọng đọc nhắc nhở của TASKFLOW.'
     );
 
-    speech.lang = 'vi-VN';
-    speech.rate = 0.9;
+    utterance.lang = 'vi-VN';
+    utterance.volume = 1;
+    utterance.rate = 0.9;
 
-    const voices = window.speechSynthesis.getVoices();
-    const vietnameseVoice = voices.find(v =>
-        v.lang.toLowerCase().startsWith('vi')
-    );
+    const voices = speechSynthesis.getVoices();
+    const vietnameseVoice = voices.find(v => v.lang.toLowerCase().startsWith('vi'));
 
-    if (vietnameseVoice) {
-        speech.voice = vietnameseVoice;
-    }
+    if (vietnameseVoice) utterance.voice = vietnameseVoice;
 
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(speech);
+    speechSynthesis.cancel();
+    speechSynthesis.speak(utterance);
 });
 
-darkToggle.addEventListener('change', () => {
-    localStorage.setItem(
-        'darkMode',
-        darkToggle.checked ? 'on' : 'off'
-    );
-
-    document.body.classList.toggle('dark', darkToggle.checked);
+document.getElementById('darkModeButton').addEventListener('click', () => {
+    const enabled = localStorage.getItem('darkMode') === 'on';
+    localStorage.setItem('darkMode', enabled ? 'off' : 'on');
+    document.body.classList.toggle('bg-dark', !enabled);
+    document.body.classList.toggle('text-white', !enabled);
 });
+
+updateVoiceSetting();
 </script>
-
 </body>
 </html>
