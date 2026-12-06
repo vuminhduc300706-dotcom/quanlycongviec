@@ -1598,7 +1598,7 @@ $pageTitle = 'Không gian công việc';
     <?php endif; ?>
 
     <div class="text-center muted small mt-4">
-        TASKFLOW · Quản lý công việc cá nhân
+        TASKFLOW · Quản lý theo dõi công việc cá nhân
     </div>
 
 </main>
