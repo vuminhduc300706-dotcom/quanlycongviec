@@ -2999,7 +2999,309 @@ if ('serviceWorker' in navigator) {
             }
         }
 
-    </style>
+    
+
+/* ==========================================================
+   TASKFLOW PASTEL BLOOM – nâng cấp giao diện
+   Chỉ bổ sung CSS; giữ nguyên PHP, SQL và JavaScript.
+========================================================== */
+:root {
+    --bloom-lavender: #e9ddff;
+    --bloom-pink: #ffe1ed;
+    --bloom-mint: #dff5e9;
+    --bloom-blue: #e0efff;
+    --bloom-peach: #ffeadb;
+    --bloom-yellow: #fff3c9;
+    --bloom-ink: #514666;
+}
+
+body {
+    position: relative;
+    isolation: isolate;
+    background:
+        radial-gradient(circle at 7% 8%, rgba(239, 218, 255, .72), transparent 24rem),
+        radial-gradient(circle at 94% 15%, rgba(213, 244, 229, .68), transparent 25rem),
+        radial-gradient(circle at 82% 88%, rgba(255, 226, 236, .58), transparent 24rem),
+        var(--bg);
+}
+
+/* Hoa, lá, mây và sao trang trí nền – không cản thao tác */
+body::before,
+body::after {
+    position: fixed;
+    z-index: -1;
+    pointer-events: none;
+    white-space: pre;
+    line-height: 2.3;
+    opacity: .34;
+    font-size: 23px;
+}
+body::before {
+    content: "✿       ✦             ☁\A      ❀             ✧\A  ☘             ✿       ☁";
+    top: 7%;
+    left: 1.5%;
+    color: #b59bdc;
+}
+body::after {
+    content: "☁          ✧       ❀\A      ✿            ☘\A  ✦          ❀";
+    right: 1.5%;
+    bottom: 5%;
+    color: #8ebfa7;
+    text-align: right;
+}
+
+.brand {
+    font-weight: 900;
+    background: linear-gradient(100deg, #8c70c7, #e58eb1 55%, #6cae9b);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 3px 7px rgba(164, 128, 201, .16));
+}
+
+.topbar h2 {
+    background: linear-gradient(95deg, #7861b4, #d47fa7 55%, #69a995);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    font-weight: 850;
+}
+
+.taskflow-greeting {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(110deg, #f0e8ff, #fff0f5 52%, #e8f7ef) !important;
+    border: 1px solid #e8d9f4 !important;
+    box-shadow: 0 9px 24px rgba(155, 125, 190, .13);
+}
+.taskflow-greeting::after {
+    content: "✿  ✧";
+    position: absolute;
+    right: 17px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #c39acb;
+    font-size: 21px;
+    opacity: .72;
+}
+
+.stat-card {
+    position: relative;
+    overflow: hidden;
+    transition: transform .22s ease, box-shadow .22s ease, border-color .22s ease;
+}
+.stat-card:nth-child(4n+1) {
+    background: linear-gradient(145deg, #fff, #f0eaff);
+    border-color: #dfd1f5;
+}
+.stat-card:nth-child(4n+2) {
+    background: linear-gradient(145deg, #fff, #e8f7ef);
+    border-color: #ccebd9;
+}
+.stat-card:nth-child(4n+3) {
+    background: linear-gradient(145deg, #fff, #fff0e8);
+    border-color: #f5d9ca;
+}
+.stat-card:nth-child(4n) {
+    background: linear-gradient(145deg, #fff, #eaf3ff);
+    border-color: #d5e5f8;
+}
+.stat-card::after {
+    content: "✦";
+    position: absolute;
+    right: 13px;
+    top: 7px;
+    color: rgba(151, 125, 190, .35);
+    font-size: 23px;
+}
+.stat-card:hover {
+    transform: translateY(-5px);
+    box-shadow: 0 15px 30px rgba(117, 94, 158, .16);
+}
+
+.surface,
+.search-box,
+.task-card,
+.timeline-legend,
+.kanban-column,
+.calendar-container,
+.card {
+    border-radius: 18px;
+    box-shadow: 0 8px 24px rgba(117, 94, 158, .09);
+}
+
+.task-card {
+    position: relative;
+    border: 1px solid #e9e2f3;
+    border-left: 5px solid #b8a4df;
+    background: var(--surface);
+    transition: transform .2s ease, box-shadow .2s ease;
+}
+.task-card:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 14px 28px rgba(117, 94, 158, .15);
+}
+.task-card:has(.priority-high),
+.task-card:has(.priority-cao),
+.task-card:has(.badge-high) {
+    border-left-color: #e58b9b;
+}
+.task-card:has(.priority-medium),
+.task-card:has(.priority-trung-binh),
+.task-card:has(.badge-medium) {
+    border-left-color: #e6b45e;
+}
+.task-card:has(.priority-low),
+.task-card:has(.priority-thap),
+.task-card:has(.badge-low) {
+    border-left-color: #75bd9a;
+}
+
+button,
+.btn,
+.nav-link-custom,
+.view-tab,
+a.btn {
+    transition: transform .18s ease, box-shadow .18s ease, filter .18s ease;
+}
+.btn,
+button.btn {
+    border-radius: 12px;
+    font-weight: 650;
+}
+.btn-primary,
+button.btn-primary {
+    border: 0;
+    background: linear-gradient(110deg, #9b83d0, #c18fc8);
+    box-shadow: 0 5px 13px rgba(151, 123, 197, .22);
+}
+.btn-primary:hover,
+button.btn-primary:hover {
+    filter: brightness(1.04);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 17px rgba(151, 123, 197, .28);
+}
+.btn-success { box-shadow: 0 4px 12px rgba(91, 174, 129, .14); }
+.btn-danger { box-shadow: 0 4px 12px rgba(219, 112, 132, .13); }
+
+.nav-link-custom {
+    border: 1px solid transparent;
+}
+.nav-link-custom:hover,
+.nav-link-custom.active {
+    box-shadow: 0 5px 14px rgba(151, 123, 197, .12);
+}
+
+.table {
+    --bs-table-bg: transparent;
+    border-color: #e9e2f3;
+    border-radius: 14px;
+    overflow: hidden;
+}
+.table thead th {
+    background: #f0eafb;
+    color: #665487;
+    font-weight: 750;
+}
+.table tbody tr {
+    transition: background .16s ease;
+}
+.table tbody tr:hover {
+    background: rgba(239, 232, 251, .55);
+}
+
+.kanban-column {
+    background: linear-gradient(180deg, rgba(245, 239, 255, .92), rgba(255,255,255,.9));
+    border: 1px solid #e7def3;
+    padding: 13px;
+}
+.kanban-column:nth-child(2n) {
+    background: linear-gradient(180deg, rgba(232, 247, 239, .9), rgba(255,255,255,.92));
+}
+.calendar-day,
+.calendar-cell {
+    border-radius: 12px;
+    transition: background .18s ease, box-shadow .18s ease;
+}
+.calendar-day:hover,
+.calendar-cell:hover {
+    background: #f2ebff;
+    box-shadow: inset 0 0 0 1px #d9c9f1;
+}
+.timeline-viewport {
+    border-radius: 16px;
+    background: linear-gradient(180deg, rgba(246, 241, 255, .8), rgba(255,255,255,.92));
+    border: 1px solid #e9e0f4;
+}
+.timeline-legend {
+    background: linear-gradient(100deg, #f4efff, #fff1f5, #edf8f1);
+    border: 1px solid #e7def2;
+}
+
+input.form-control,
+select.form-select,
+textarea.form-control {
+    border-radius: 11px;
+    border-color: #e3d9ef;
+}
+input.form-control:focus,
+select.form-select:focus,
+textarea.form-control:focus {
+    border-color: #b69cde;
+    box-shadow: 0 0 0 .2rem rgba(173, 148, 215, .16);
+}
+
+/* Chế độ tối: giữ nền tối, không để lớp pastel sáng ghi đè */
+body.dark-mode {
+    background:
+        radial-gradient(circle at 7% 8%, rgba(93, 71, 128, .22), transparent 24rem),
+        radial-gradient(circle at 94% 15%, rgba(54, 104, 83, .18), transparent 25rem),
+        var(--bg);
+}
+body.dark-mode .taskflow-greeting,
+body.dark-mode .stat-card,
+body.dark-mode .surface,
+body.dark-mode .search-box,
+body.dark-mode .task-card,
+body.dark-mode .kanban-column,
+body.dark-mode .timeline-viewport,
+body.dark-mode .timeline-legend {
+    background: var(--surface) !important;
+    color: var(--text);
+    border-color: var(--border) !important;
+}
+body.dark-mode .stat-card:nth-child(4n+1) { box-shadow: inset 0 3px 0 #9278c6, var(--shadow); }
+body.dark-mode .stat-card:nth-child(4n+2) { box-shadow: inset 0 3px 0 #70b995, var(--shadow); }
+body.dark-mode .stat-card:nth-child(4n+3) { box-shadow: inset 0 3px 0 #d99a83, var(--shadow); }
+body.dark-mode .stat-card:nth-child(4n) { box-shadow: inset 0 3px 0 #7da9d8, var(--shadow); }
+body.dark-mode .topbar h2 {
+    background: linear-gradient(95deg, #c6b3f2, #f0b4ce 55%, #9ed9bd);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+body.dark-mode .taskflow-greeting::after { color: #bba2e0; }
+body.dark-mode .table thead th { background: #303047; color: #e8defb; }
+body.dark-mode .table tbody tr:hover { background: rgba(155, 139, 195, .10); }
+body.dark-mode input.form-control,
+body.dark-mode select.form-select,
+body.dark-mode textarea.form-control {
+    background: #20283a;
+    color: #edf0fa;
+    border-color: #414b63;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .stat-card, .task-card, .btn, button, .nav-link-custom,
+    .calendar-day, .calendar-cell {
+        transition: none !important;
+    }
+    .stat-card:hover, .task-card:hover, .btn:hover, button:hover {
+        transform: none !important;
+    }
+}
+
+</style>
 
 <script>
 (function () {
