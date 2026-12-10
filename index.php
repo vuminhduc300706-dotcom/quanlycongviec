@@ -62,6 +62,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'due_reminders') {
             t.id AS reminder_id,
             t.id AS task_id,
             t.title,
+            t.description,
             CONCAT(t.start_date, ' ', t.start_time) AS remind_at
         FROM tasks t
         WHERE t.user_id = ?
@@ -194,8 +195,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST'
 
     $stmt->bind_param("i", $userId);
     $success = $stmt->execute();
+    $updatedCount = $success ? $stmt->affected_rows : 0;
 
-    jsonResponse(['success' => $success]);
+    jsonResponse([
+        'success' => $success,
+        'updated' => $updatedCount
+    ]);
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST'
@@ -2241,7 +2246,13 @@ async function checkDueReminders() {
 
         const ids = reminders.map(item => item.reminder_id);
 for (const reminder of reminders) {
-    const message = 'Đã đến giờ thực hiện công việc: ' + reminder.title;
+    const description = (reminder.description || '').trim();
+
+    const message = 'Đã đến giờ thực hiện công việc: '
+        + reminder.title
+        + (description
+            ? '. Mô tả công việc: ' + description
+            : '');
 
     if (voiceEnabled) {
         await speakText(message);
@@ -2268,24 +2279,45 @@ for (const reminder of reminders) {
     reminderChecking = false;
 }
 
-/* Tự động cập nhật trạng thái */
+/* Tự động cập nhật trạng thái khi công việc vừa quá hạn */
+let automaticStatusChecking = false;
+
 async function updateAutomaticStatus() {
+    if (automaticStatusChecking) return;
+    automaticStatusChecking = true;
+
     const formData = new FormData();
     formData.append('action', 'update_auto_status');
 
     try {
-        await fetch('index.php', {
+        const response = await fetch('index.php', {
             method: 'POST',
-            body: formData
+            body: formData,
+            cache: 'no-store'
         });
+
+        if (!response.ok) {
+            throw new Error('Không thể cập nhật trạng thái tự động.');
+        }
+
+        const result = await response.json();
+
+        // Chỉ tải lại giao diện khi có ít nhất một công việc được cập nhật.
+        if (result.success && Number(result.updated) > 0) {
+            window.location.reload();
+            return;
+        }
     } catch (error) {
         console.error('Không thể cập nhật trạng thái tự động:', error);
+    } finally {
+        automaticStatusChecking = false;
     }
 }
 
 updateAutomaticStatus();
-checkDueReminders();
+setInterval(updateAutomaticStatus, 10000);
 
+checkDueReminders();
 setInterval(checkDueReminders, 1000);
 
 /* Service Worker */
