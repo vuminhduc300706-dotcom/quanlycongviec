@@ -1,4 +1,3 @@
-
 <?php
 require_once "config.php";
 kiemTraDangNhap();
@@ -268,7 +267,7 @@ $statusFilter = trim($_GET['status'] ?? '');
 $priorityFilter = trim($_GET['priority'] ?? '');
 $view = $_GET['view'] ?? 'list';
 
-$allowedViews = ['list', 'board', 'calendar', 'timeline'];
+$allowedViews = ['list', 'board', 'calendar', 'timeline', 'completed'];
 
 if (!in_array($view, $allowedViews, true)) {
     $view = 'list';
@@ -299,9 +298,17 @@ $sql = "
     LEFT JOIN tags g ON g.id = tt.tag_id
     WHERE t.user_id = ?
 ";
-
 $params = [$userId];
 $types = "i";
+
+/* Tách công việc đã hoàn thành */
+if ($view === 'completed') {
+    $sql .= " AND t.status = 'Đã hoàn thành'";
+} elseif (!in_array($view, ['timeline', 'board'], true)) {
+    // Trang thường ẩn việc đã hoàn thành; riêng Bảng phải hiện đủ 3 cột,
+    // bao gồm cả công việc đã hoàn thành và số lượng của cột này.
+    $sql .= " AND t.status <> 'Đã hoàn thành'";
+}
 
 if ($search !== '') {
     $sql .= " AND (t.title LIKE ? OR t.description LIKE ?)";
@@ -353,22 +360,36 @@ while ($row = $result->fetch_assoc()) {
     $tasks[] = $row;
 }
 
-/* Thống kê */
-$totalTasks = count($tasks);
-$completedTasks = 0;
-$inProgressTasks = 0;
-$notStartedTasks = 0;
+/* Thống kê tổng quan: luôn đếm TOÀN BỘ công việc của tài khoản,
+   không phụ thuộc trang đang xem, bộ lọc hay trạng thái hoàn thành. */
+$statsSql = "
+    SELECT
+        COUNT(*) AS total_tasks,
+        COALESCE(SUM(status = 'Đã hoàn thành'), 0) AS completed_tasks,
+        COALESCE(SUM(status = 'Đang thực hiện'), 0) AS in_progress_tasks,
+        COALESCE(SUM(status = 'Chưa bắt đầu'), 0) AS not_started_tasks
+    FROM tasks
+    WHERE user_id = ?
+";
+
+$statsStmt = $conn->prepare($statsSql);
+
+if (!$statsStmt) {
+    die("Lỗi truy vấn thống kê: " . h($conn->error));
+}
+
+$statsStmt->bind_param("i", $userId);
+$statsStmt->execute();
+$statsResult = $statsStmt->get_result();
+$stats = $statsResult->fetch_assoc() ?: [];
+
+$totalTasks = (int)($stats['total_tasks'] ?? 0);
+$completedTasks = (int)($stats['completed_tasks'] ?? 0);
+$inProgressTasks = (int)($stats['in_progress_tasks'] ?? 0);
+$notStartedTasks = (int)($stats['not_started_tasks'] ?? 0);
 $upcomingTasks = 0;
 
 foreach ($tasks as $task) {
-    if ($task['status'] === 'Đã hoàn thành') {
-        $completedTasks++;
-    } elseif ($task['status'] === 'Đang thực hiện') {
-        $inProgressTasks++;
-    } else {
-        $notStartedTasks++;
-    }
-
     if (!empty($task['start_date']) && $task['start_date'] >= date('Y-m-d')) {
         $upcomingTasks++;
     }
@@ -908,6 +929,62 @@ $pageTitle = 'Không gian công việc';
             border-radius: 3px;
         }
 
+        /* SWEEP LINE: kéo thủ công và tự động theo thời gian thực */
+        .timeline-sweep-line {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 20px;
+            z-index: 20;
+            cursor: ew-resize;
+            touch-action: none;
+            transform: translateX(-50%);
+        }
+
+        .timeline-sweep-line::before {
+            content: "";
+            position: absolute;
+            left: 9px;
+            top: 0;
+            bottom: 0;
+            border-left: 3px dashed #e53935;
+            pointer-events: none;
+        }
+
+        .timeline-sweep-label {
+            position: absolute;
+            top: 2px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 4px 7px;
+            border-radius: 5px;
+            background: #e53935;
+            color: #fff;
+            font-size: 11px;
+            font-weight: 700;
+            white-space: nowrap;
+            pointer-events: none;
+        }
+
+        .timeline-bar.is-past {
+            opacity: .28;
+            filter: grayscale(.4);
+        }
+
+        .timeline-bar.is-hidden-past { display: none; }
+        .timeline-bar.state-completed { text-decoration: line-through; }
+        .timeline-bar.state-expired { outline: 2px solid #7b1e27; }
+        .timeline-bar.state-active { outline: 2px solid rgba(255,255,255,.9); }
+
+        .timeline-options {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin: 12px 0;
+        }
+
         .empty-state {
             text-align: center;
             color: var(--muted);
@@ -973,6 +1050,220 @@ $pageTitle = 'Không gian công việc';
 
             .calendar-date { font-size: 10px; }
         }
+
+        /* TASKFLOW UI REFRESH - giữ nguyên cấu trúc và chức năng */
+        :root {
+            --bg: #f4f6fc;
+            --surface: #ffffff;
+            --text: #20283a;
+            --muted: #778198;
+            --border: #e8ebf4;
+            --primary: #6268df;
+            --shadow: 0 8px 26px rgba(38, 48, 92, .065);
+        }
+
+        body {
+            background:
+                radial-gradient(circle at 88% 2%, rgba(112, 119, 235, .07), transparent 25%),
+                var(--bg);
+            font-family: Inter, "Segoe UI", Arial, sans-serif;
+            letter-spacing: .05px;
+        }
+
+        .sidebar {
+            background: rgba(255,255,255,.96);
+            border-right: 1px solid #e9ebf5;
+            box-shadow: 5px 0 24px rgba(35,45,90,.035);
+            padding-top: 28px;
+        }
+
+        .brand {
+            color: #6268df;
+            letter-spacing: 1.4px;
+            font-size: 24px;
+        }
+
+        .nav-link-custom {
+            min-height: 43px;
+            border-radius: 12px;
+            font-weight: 600;
+            transition: background .18s ease, color .18s ease, transform .18s ease;
+        }
+
+        .nav-link-custom:hover {
+            background: #f1f2ff;
+            color: #555bd1;
+            transform: translateX(2px);
+        }
+
+        .nav-link-custom.active {
+            color: #555bd1;
+            background: linear-gradient(100deg, #eeefff, #f7f7ff);
+            box-shadow: inset 3px 0 0 #6268df;
+        }
+
+        .main {
+            padding: 30px clamp(18px, 3vw, 42px);
+        }
+
+        .topbar {
+            margin-bottom: 27px;
+        }
+
+        .topbar h2 {
+            color: #252d43;
+            letter-spacing: -.45px;
+            font-size: clamp(23px, 2vw, 28px);
+        }
+
+        .surface,
+        .stat-card,
+        .search-box {
+            border: 1px solid var(--border);
+            border-radius: 17px;
+            box-shadow: var(--shadow);
+        }
+
+        .surface {
+            transition: box-shadow .2s ease, transform .2s ease;
+        }
+
+        .stat-card {
+            background: linear-gradient(145deg, #fff, #fbfbff);
+            padding: 21px;
+        }
+
+        .stat-number {
+            color: #30395a;
+            font-size: 30px;
+            letter-spacing: -.7px;
+        }
+
+        .stat-label {
+            font-weight: 600;
+            letter-spacing: .1px;
+        }
+
+        .search-box {
+            background: var(--surface);
+            padding: 17px;
+        }
+
+        .form-control,
+        .form-select {
+            border: 1px solid #e2e6f0;
+            border-radius: 10px;
+            min-height: 40px;
+            box-shadow: none;
+        }
+
+        .form-control:focus,
+        .form-select:focus {
+            border-color: #8589eb;
+            box-shadow: 0 0 0 .2rem rgba(98,104,223,.12);
+        }
+
+        .btn {
+            border-radius: 10px;
+            font-weight: 600;
+            transition: transform .16s ease, box-shadow .16s ease;
+        }
+
+        .btn:hover {
+            transform: translateY(-1px);
+        }
+
+        .btn-primary {
+            background: #6268df;
+            border-color: #6268df;
+            box-shadow: 0 4px 10px rgba(98,104,223,.16);
+        }
+
+        .btn-primary:hover {
+            background: #535bd0;
+            border-color: #535bd0;
+        }
+
+        .taskflow-greeting {
+            background: linear-gradient(110deg, #f0f1ff, #ffffff 75%);
+            border: 1px solid #e5e6ff;
+            border-radius: 14px;
+            color: #414a83;
+            padding: 14px 18px;
+        }
+
+        .board,
+        .calendar,
+        .timeline-viewport {
+            scrollbar-color: #c6c9ef transparent;
+            scrollbar-width: thin;
+        }
+
+        .timeline-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px 18px;
+            padding: 14px 16px;
+            margin-top: 14px;
+            background: #fafaff;
+            border: 1px solid var(--border);
+            border-radius: 13px;
+        }
+
+        .timeline-legend-item {
+            color: #596176;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        body.dark-mode {
+            --bg: #151a29;
+            --surface: #20283a;
+            --text: #edf0fa;
+            --muted: #a7b0c4;
+            --border: #343d53;
+            --primary: #9297ff;
+            --shadow: 0 8px 26px rgba(0,0,0,.18);
+        }
+
+        body.dark-mode .sidebar {
+            background: #1b2233;
+            border-color: #343d53;
+        }
+
+        body.dark-mode .topbar h2,
+        body.dark-mode .stat-number {
+            color: #edf0fa;
+        }
+
+        body.dark-mode .stat-card,
+        body.dark-mode .taskflow-greeting,
+        body.dark-mode .timeline-legend {
+            background: #20283a;
+            border-color: #343d53;
+            color: #e5e9f7;
+        }
+
+        body.dark-mode .nav-link-custom:hover,
+        body.dark-mode .nav-link-custom.active {
+            background: #303753;
+            color: #b9bdff;
+        }
+
+        @media (max-width: 650px) {
+            .main {
+                padding: 16px 12px;
+            }
+
+            .stat-card {
+                padding: 16px;
+            }
+
+            .stat-number {
+                font-size: 25px;
+            }
+        }
+
     </style>
 </head>
 
@@ -981,7 +1272,7 @@ $pageTitle = 'Không gian công việc';
 <aside class="sidebar">
     <div class="brand">TASKFLOW</div>
 
-    <a class="nav-link-custom active" href="index.php">
+<a class="nav-link-custom <?= $view === 'list' && empty($_GET['view']) ? 'active' : '' ?>" href="index.php">
         <i class="bi bi-grid"></i> Tổng quan
     </a>
 
@@ -997,9 +1288,15 @@ $pageTitle = 'Không gian công việc';
         <i class="bi bi-kanban"></i> Bảng công việc
     </a>
 
-    <a class="nav-link-custom" href="index.php?view=timeline">
-        <i class="bi bi-calendar-range"></i> Tuần / Tháng / Năm
-    </a>
+    <a class="nav-link-custom <?= $view === 'timeline' ? 'active' : '' ?>"
+   href="index.php?view=timeline">
+    <i class="bi bi-calendar-range"></i> Tuần / Tháng / Năm
+</a>
+
+<a class="nav-link-custom <?= $view === 'completed' ? 'active' : '' ?>"
+   href="index.php?view=completed">
+    <i class="bi bi-check-circle"></i> Đã hoàn thành
+</a>
 
     <a class="nav-link-custom" href="caidat.php">
         <i class="bi bi-gear"></i> Cài đặt
@@ -1131,25 +1428,42 @@ $pageTitle = 'Không gian công việc';
         </a>
     </div>
 
-    <?php if ($view === 'list'): ?>
+    <?php if ($view === 'list' || $view === 'completed'): ?>
 
-        <div class="d-flex justify-content-between align-items-center mb-3">
-            <h5 class="fw-bold mb-0">Danh sách công việc</h5>
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+    <h5 class="fw-bold mb-0">
+        <?= $view === 'completed' ? 'Công việc đã hoàn thành' : 'Danh sách công việc' ?>
+    </h5>
 
-            <form method="POST" id="bulkDeleteForm">
-                <input type="hidden" name="action" value="bulk_delete">
-                <button type="submit" class="btn btn-outline-danger btn-sm">
-                    <i class="bi bi-trash"></i> Xóa đã chọn
-                </button>
-            </form>
-        </div>
+    <div class="d-flex gap-2">
+        <button type="button"
+                class="btn btn-outline-primary btn-sm"
+                id="selectAllTasks">
+            <i class="bi bi-check-all"></i> Chọn tất cả
+        </button>
+
+        <form method="POST" id="bulkDeleteForm">
+            <input type="hidden" name="action" value="bulk_delete">
+
+            <button type="submit" class="btn btn-outline-danger btn-sm">
+                <i class="bi bi-trash"></i> Xóa đã chọn
+            </button>
+        </form>
+    </div>
+</div>
 
         <?php if (empty($tasks)): ?>
             <div class="surface empty-state">
                 <i class="bi bi-clipboard-check fs-1"></i>
-                <h5 class="mt-3">Chưa có công việc</h5>
-                <p>Hãy thêm công việc đầu tiên của bạn.</p>
-                <a href="congviec.php" class="btn btn-primary">Thêm công việc</a>
+               <?php if ($view === 'completed'): ?>
+    <h5 class="mt-3">Chưa có công việc hoàn thành</h5>
+    <p>Các công việc hoàn thành sẽ được hiển thị tại đây.</p>
+    <a href="index.php" class="btn btn-primary">Quay lại công việc</a>
+<?php else: ?>
+    <h5 class="mt-3">Chưa có công việc</h5>
+    <p>Hãy thêm công việc đầu tiên của bạn.</p>
+    <a href="congviec.php" class="btn btn-primary">Thêm công việc</a>
+<?php endif; ?>
             </div>
         <?php else: ?>
 
@@ -1376,223 +1690,80 @@ $pageTitle = 'Không gian công việc';
             </div>
         </div>
 
-        <?php if (empty($timelineItems)): ?>
+        <!-- TÙY CHỌN TIMELINE -->
+        <div class="timeline-options">
+            <label class="form-check-label">
+                <input type="checkbox" class="form-check-input" id="timelineHidePast">
+                Ẩn công việc đã qua
+            </label>
 
+            <button type="button" class="btn btn-sm btn-outline-primary" id="timelineLiveButton">
+                <i class="bi bi-clock-history"></i> Về thời gian hiện tại
+            </button>
+        </div>
+
+        <?php if (empty($timelineItems)): ?>
             <div class="empty-state">
                 <i class="bi bi-calendar-range fs-1"></i>
-                <p class="mt-2">
-                    Chưa có công việc có ngày bắt đầu để hiển thị.
-                </p>
+                <p class="mt-2">Chưa có công việc có ngày bắt đầu để hiển thị.</p>
             </div>
-
-        <?php else: ?>
-
-            <!-- KHUNG DÒNG THỜI GIAN -->
-            <div class="timeline-viewport" id="timelineViewport">
-                <div class="timeline-canvas" id="timelineCanvas">
-                    <div class="timeline-ruler" id="timelineRuler"></div>
-                    <div class="timeline-lanes" id="timelineLanes"></div>
-                </div>
-            </div>
-
-            <!-- THANH TRƯỢT CUỘN NGANG -->
-            <div class="mt-3">
-                <input type="range"
-                       min="0"
-                       max="0"
-                       value="0"
-                       id="timelineSlider"
-                       class="timeline-slider"
-                       aria-label="Thanh trượt cuộn ngang">
-
-                <div class="small muted mt-1">
-                    Kéo thanh trượt để di chuyển ngang qua các mốc thời gian.
-                </div>
-            </div>
-
-            <!-- ĐIỀU KHIỂN ĐƯỜNG QUÉT -->
-            <div class="timeline-sweep-controls mt-3">
-
-                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
-
-                    <div>
-                        <strong>
-                            <i class="bi bi-crosshair"></i>
-                            Đường quét thời gian
-                        </strong>
-
-                        <div class="small muted" id="timelineSweepTime">
-                            Đang cập nhật thời gian hiện tại...
-                        </div>
-                    </div>
-
-                    <button type="button"
-                            class="btn btn-sm btn-primary"
-                            id="timelineLiveButton">
-                        <i class="bi bi-clock-history"></i>
-                        Về thời gian hiện tại
-                    </button>
-
-                </div>
-
-                <input type="range"
-                       min="0"
-                       max="1000"
-                       value="1000"
-                       step="1"
-                       id="timelineSweepSlider"
-                       class="timeline-slider mt-2"
-                       aria-label="Thanh trượt đường quét">
-
-                <div class="small muted mt-1">
-                    Kéo thanh này để xem trạng thái công việc tại từng thời điểm.
-                    Nhấn "Về thời gian hiện tại" để tiếp tục tự động.
-                </div>
-
-            </div>
-
-            <!-- THỐNG KÊ THEO ĐƯỜNG QUÉT -->
-            <div class="timeline-sweep-summary mt-3"
-                 id="timelineSweepSummary">
-
-                <div class="sweep-summary-item">
-                    <span class="sweep-dot upcoming"></span>
-                    Sắp tới:
-                    <strong id="sweepUpcoming">0</strong>
-                </div>
-
-                <div class="sweep-summary-item">
-                    <span class="sweep-dot active"></span>
-                    Đang diễn ra:
-                    <strong id="sweepActive">0</strong>
-                </div>
-
-                <div class="sweep-summary-item">
-                    <span class="sweep-dot completed"></span>
-                    Đã hoàn thành:
-                    <strong id="sweepCompleted">0</strong>
-                </div>
-
-                <div class="sweep-summary-item">
-                    <span class="sweep-dot expired"></span>
-                    Đã quá thời gian:
-                    <strong id="sweepExpired">0</strong>
-                </div>
-
-            </div>
-
-            <!-- CHÚ THÍCH MÀU -->
-            <div class="timeline-legend">
-
-                <div class="timeline-legend-item">
-                    <span class="timeline-legend-color"
-                          style="background:#e35b65"></span>
-                    Ưu tiên Cao
-                </div>
-
-                <div class="timeline-legend-item">
-                    <span class="timeline-legend-color"
-                          style="background:#e5a52e"></span>
-                    Ưu tiên Trung bình
-                </div>
-
-                <div class="timeline-legend-item">
-                    <span class="timeline-legend-color"
-                          style="background:#28a879"></span>
-                    Ưu tiên Thấp
-                </div>
-
-                <div class="timeline-legend-item">
-                    <span style="display:inline-block;width:18px;border-top:2px dashed #e53935"></span>
-                    Hôm nay
-                </div>
-
-                <div class="timeline-legend-item">
-                    <span style="display:inline-block;width:18px;border-top:3px dashed #e53935"></span>
-                    Đường quét
-                </div>
-
-            </div>
-
-            <!-- DỮ LIỆU TIMELINE -->
-            <script id="timelineData" type="application/json"><?= json_encode(
-                $timelineItems,
-                JSON_UNESCAPED_UNICODE |
-                JSON_HEX_TAG |
-                JSON_HEX_APOS |
-                JSON_HEX_QUOT |
-                JSON_HEX_AMP
-            ) ?></script>
-
-            <script>
-                window.timelineConfig = {
-                    mode: <?= json_encode($timelineMode) ?>,
-                    min: <?= (int)$timelineMin ?>,
-                    max: <?= (int)$timelineMax ?>
-                };
-            </script>
-
         <?php endif; ?>
 
-    </div>
-
-</div>
-<div class="mt-3">
-    <input type="range" min="0" max="0" value="0"
-           id="timelineSlider" class="timeline-slider"
-           aria-label="Thanh trượt thời gian">
-    <div class="small muted mt-1">
-        Kéo thanh trượt để di chuyển ngang qua các mốc thời gian.
-    </div>
-</div>
-
-<div class="timeline-sweep-controls mt-3">
-    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
-        <div>
-            <strong>Đường quét thời gian</strong>
-            <div class="small muted" id="timelineSweepTime">
-                Đang cập nhật thời gian hiện tại...
+        <!-- KHUNG TIMELINE LUÔN ĐƯỢC TẠO, KỂ CẢ KHI CHƯA CÓ VIỆC -->
+        <div class="timeline-viewport" id="timelineViewport">
+            <div class="timeline-canvas" id="timelineCanvas">
+                <div class="timeline-ruler" id="timelineRuler"></div>
+                <div class="timeline-lanes" id="timelineLanes"></div>
             </div>
         </div>
 
-        <button type="button" class="btn btn-sm btn-primary"
-                id="timelineLiveButton">
-            <i class="bi bi-clock-history"></i>
-            Về thời gian hiện tại
-        </button>
+        <!-- THANH CUỘN NGANG -->
+        <div class="mt-3">
+            <input type="range" min="0" max="0" value="0"
+                   id="timelineSlider" class="timeline-slider"
+                   aria-label="Thanh trượt cuộn ngang">
+        </div>
+
+        <!-- CHÚ THÍCH LUÔN HIỂN THỊ -->
+        <div class="timeline-legend">
+            <div class="timeline-legend-item">
+                <span class="timeline-legend-color" style="background:#e35b65"></span>
+                Ưu tiên Cao
+            </div>
+            <div class="timeline-legend-item">
+                <span class="timeline-legend-color" style="background:#e5a52e"></span>
+                Ưu tiên Trung bình
+            </div>
+            <div class="timeline-legend-item">
+                <span class="timeline-legend-color" style="background:#28a879"></span>
+                Ưu tiên Thấp
+            </div>
+            <div class="timeline-legend-item">
+                <span style="display:inline-block;width:18px;border-top:3px dashed #e53935"></span>
+                Đường quét
+            </div>
+        </div>
+
+        <!-- DỮ LIỆU TIMELINE -->
+        <script id="timelineData" type="application/json"><?= json_encode(
+            $timelineItems,
+            JSON_UNESCAPED_UNICODE |
+            JSON_HEX_TAG |
+            JSON_HEX_APOS |
+            JSON_HEX_QUOT |
+            JSON_HEX_AMP
+        ) ?></script>
+
+        <script>
+            window.timelineConfig = {
+                mode: <?= json_encode($timelineMode) ?>,
+                min: <?= (int)($timelineMin ?? (time() - 7 * 86400)) ?>,
+                max: <?= (int)($timelineMax ?? (time() + 7 * 86400)) ?>
+            };
+        </script>
+
     </div>
 
-    <input type="range" min="0" max="1000" value="1000"
-           step="1" id="timelineSweepSlider"
-           class="timeline-slider mt-2"
-           aria-label="Thanh trượt đường quét">
-
-    <div class="small muted mt-1">
-        Kéo để xem trạng thái công việc tại từng thời điểm.
-        Nhấn "Về thời gian hiện tại" để tiếp tục tự động.
-    </div>
-</div>
-
-<div class="timeline-sweep-summary mt-3" id="timelineSweepSummary">
-    <div class="sweep-summary-item">
-        <span class="sweep-dot upcoming"></span>
-        Sắp tới: <strong id="sweepUpcoming">0</strong>
-    </div>
-
-    <div class="sweep-summary-item">
-        <span class="sweep-dot active"></span>
-        Đang diễn ra: <strong id="sweepActive">0</strong>
-    </div>
-
-    <div class="sweep-summary-item">
-        <span class="sweep-dot completed"></span>
-        Đã hoàn thành: <strong id="sweepCompleted">0</strong>
-    </div>
-
-    <div class="sweep-summary-item">
-        <span class="sweep-dot expired"></span>
-        Đã quá thời gian: <strong id="sweepExpired">0</strong>
-    </div>
 </div>
 
     <?php endif; ?>
@@ -1710,113 +1881,106 @@ document.querySelectorAll('.board-column').forEach(column => {
     });
 });
 
-/* TIMELINE - THUẬT TOÁN SWEEP LINE */
+/* ==========================================
+   TASKFLOW TIMELINE - SWEEP LINE
+   Tự động theo thời gian thực + kéo thủ công
+========================================== */
 const timelineViewport = document.getElementById('timelineViewport');
 const timelineCanvas = document.getElementById('timelineCanvas');
 const timelineRuler = document.getElementById('timelineRuler');
 const timelineLanes = document.getElementById('timelineLanes');
 const timelineSlider = document.getElementById('timelineSlider');
+const timelineHidePast = document.getElementById('timelineHidePast');
+const timelineLiveButton = document.getElementById('timelineLiveButton');
 
-function renderTimeline() {
-    if (!timelineViewport || !timelineCanvas ||
-        !timelineRuler || !timelineLanes) return;
+let timelineTasks = [];
+let timelineStart = 0;
+let timelineEnd = 0;
+let timelinePixelsPerDay = 75;
+let manualSweepTime = null;
+let draggingSweepLine = false;
+let timelineSweepLine = null;
+const TIMELINE_DAY = 86400;
 
-    const dataElement = document.getElementById('timelineData');
-    const tasks = JSON.parse(dataElement?.textContent || '[]');
-    const config = window.timelineConfig;
-
-    if (!tasks.length || !config) return;
-
-    const DAY = 86400;
-    const startTime = config.min;
-    const endTime = config.max;
-    const totalDays = Math.max(1, (endTime - startTime) / DAY);
-
-    let pixelsPerDay = 75;
-
-    if (config.mode === 'month') pixelsPerDay = 28;
-    if (config.mode === 'year') pixelsPerDay = 12;
-
-    const canvasWidth = Math.max(
-        timelineViewport.clientWidth,
-        Math.ceil(totalDays * pixelsPerDay)
-    );
-
-    timelineCanvas.style.width = canvasWidth + 'px';
-
-    function getPosition(timestamp) {
-        return ((timestamp - startTime) / DAY) * pixelsPerDay;
+function getTimelineData() {
+    const element = document.getElementById('timelineData');
+    if (!element) return [];
+    try {
+        const data = JSON.parse(element.textContent || '[]');
+        return Array.isArray(data) ? data : [];
+    } catch (error) {
+        console.error('Không đọc được dữ liệu Timeline:', error);
+        return [];
     }
+}
 
-    /* Vạch chia và số trên trục thời gian */
+function formatSweepDate(timestamp) {
+    return new Date(timestamp * 1000).toLocaleString('vi-VN', {
+        day: '2-digit', month: '2-digit', year: 'numeric',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+}
+
+function getTimelinePosition(timestamp) {
+    return ((timestamp - timelineStart) / TIMELINE_DAY) * timelinePixelsPerDay;
+}
+
+function classifyTimelineTask(task, cursorTime) {
+    if (task.status === 'Đã hoàn thành') {
+        return { key: 'completed', label: 'Đã hoàn thành' };
+    }
+    if (cursorTime > Number(task.end)) {
+        return { key: 'expired', label: 'Quá hạn' };
+    }
+    if (cursorTime < Number(task.start)) {
+        return { key: 'upcoming', label: 'Sắp tới' };
+    }
+    return { key: 'active', label: 'Đang thực hiện' };
+}
+
+function renderTimelineRuler() {
     timelineRuler.innerHTML = '';
-
-    let tickDate = new Date(startTime * 1000);
+    const config = window.timelineConfig || {};
+    const tickDate = new Date(timelineStart * 1000);
     tickDate.setHours(0, 0, 0, 0);
+    const stepDays = config.mode === 'year' ? 30 : (config.mode === 'month' ? 7 : 1);
 
-    const stepDays = config.mode === 'week'
-        ? 1
-        : config.mode === 'month' ? 7 : 30;
-
-    while (tickDate.getTime() / 1000 <= endTime) {
+    while (tickDate.getTime() / 1000 <= timelineEnd) {
         const timestamp = tickDate.getTime() / 1000;
         const tick = document.createElement('div');
-
         tick.className = 'timeline-tick';
-        tick.style.left = getPosition(timestamp) + 'px';
-
-        let label;
-
-        if (config.mode === 'year') {
-            label = (tickDate.getMonth() + 1) + '/' + tickDate.getFullYear();
-        } else {
-            label = tickDate.getDate() + '/' + (tickDate.getMonth() + 1);
-        }
-
-        const number = document.createElement('span');
-        number.textContent = label;
-        tick.appendChild(number);
+        tick.style.left = getTimelinePosition(timestamp) + 'px';
+        const label = document.createElement('span');
+        label.textContent = config.mode === 'year'
+            ? (tickDate.getMonth() + 1) + '/' + tickDate.getFullYear()
+            : tickDate.getDate() + '/' + (tickDate.getMonth() + 1);
+        tick.appendChild(label);
         timelineRuler.appendChild(tick);
-
         tickDate.setDate(tickDate.getDate() + stepDays);
     }
+}
 
-    /*
-     * Sweep Line:
-     * 1. Sắp xếp công việc theo thời điểm bắt đầu.
-     * 2. Kiểm tra hàng đang có.
-     * 3. Nếu hàng đã kết thúc trước công việc mới thì tái sử dụng.
-     * 4. Nếu tất cả hàng đều đang bận thì tạo hàng mới.
-     */
-    const sortedTasks = [...tasks].sort((a, b) => {
-        return a.start - b.start || a.end - b.end;
-    });
-
+function renderTimelineTasks() {
+    timelineLanes.innerHTML = '';
+    const sortedTasks = [...timelineTasks].sort((a, b) =>
+        Number(a.start) - Number(b.start) || Number(a.end) - Number(b.end)
+    );
     const laneEndTimes = [];
     const assignedTasks = [];
 
     sortedTasks.forEach(task => {
-        let lane = laneEndTimes.findIndex(end => end <= task.start);
-
+        let lane = laneEndTimes.findIndex(end => end <= Number(task.start));
         if (lane === -1) {
             lane = laneEndTimes.length;
-            laneEndTimes.push(task.end);
+            laneEndTimes.push(Number(task.end));
         } else {
-            laneEndTimes[lane] = task.end;
+            laneEndTimes[lane] = Number(task.end);
         }
-
-        assignedTasks.push({
-            ...task,
-            lane: lane
-        });
+        assignedTasks.push({ ...task, lane });
     });
-
-    /* Vẽ các hàng */
-    timelineLanes.innerHTML = '';
 
     const laneCount = Math.max(1, laneEndTimes.length);
     timelineLanes.style.height = (laneCount * 42) + 'px';
-
     for (let i = 0; i < laneCount; i++) {
         const lane = document.createElement('div');
         lane.className = 'timeline-lane';
@@ -1827,83 +1991,153 @@ function renderTimeline() {
         timelineLanes.appendChild(lane);
     }
 
-    /* Vẽ các thanh công việc theo thời gian */
     assignedTasks.forEach(task => {
         const bar = document.createElement('a');
-
         bar.className = 'timeline-bar';
+        bar.dataset.taskId = String(task.id);
+        if (task.priority === 'Cao') bar.classList.add('priority-high');
+        else if (task.priority === 'Trung bình') bar.classList.add('priority-medium');
+        else bar.classList.add('priority-low');
 
-        if (task.priority === 'Cao') {
-            bar.classList.add('priority-high');
-        } else if (task.priority === 'Trung bình') {
-            bar.classList.add('priority-medium');
-        } else {
-            bar.classList.add('priority-low');
-        }
-
-        const left = getPosition(task.start);
-        const width = Math.max(5, getPosition(task.end) - left);
-
+        const left = getTimelinePosition(Number(task.start));
+        const width = Math.max(5, getTimelinePosition(Number(task.end)) - left);
         bar.style.left = left + 'px';
         bar.style.width = width + 'px';
         bar.style.top = (task.lane * 42 + 8) + 'px';
-
         bar.href = 'suacongviec.php?id=' + encodeURIComponent(task.id);
         bar.textContent = task.title;
-        bar.title = task.title + ' - ' + task.status;
-
         timelineLanes.appendChild(bar);
     });
-
-    /* Vạch đỏ nét đứt đánh dấu hôm nay */
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const todayTimestamp = today.getTime() / 1000;
-
-    if (todayTimestamp >= startTime && todayTimestamp <= endTime) {
-        const marker = document.createElement('div');
-
-        marker.className = 'timeline-today';
-        marker.style.left = getPosition(todayTimestamp) + 'px';
-
-        const label = document.createElement('span');
-        label.className = 'timeline-today-label';
-        label.textContent = 'Hôm nay';
-
-        marker.appendChild(label);
-        timelineCanvas.appendChild(marker);
-    }
-
-    updateTimelineSlider();
 }
 
-/* Đồng bộ thanh trượt */
+function renderTodayLine() {
+    const oldMarker = timelineCanvas.querySelector('.timeline-today');
+    if (oldMarker) oldMarker.remove();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const timestamp = today.getTime() / 1000;
+    if (timestamp < timelineStart || timestamp > timelineEnd) return;
+
+    const marker = document.createElement('div');
+    marker.className = 'timeline-today';
+    marker.style.left = getTimelinePosition(timestamp) + 'px';
+    const label = document.createElement('span');
+    label.className = 'timeline-today-label';
+    label.textContent = 'Hôm nay';
+    marker.appendChild(label);
+    timelineCanvas.appendChild(marker);
+}
+
+function getCurrentSweepTime() {
+    return manualSweepTime !== null ? manualSweepTime : Date.now() / 1000;
+}
+
+function updateTimelineTaskStates(cursorTime) {
+    const hidePast = Boolean(timelineHidePast && timelineHidePast.checked);
+    document.querySelectorAll('.timeline-bar').forEach(bar => {
+        const task = timelineTasks.find(item => Number(item.id) === Number(bar.dataset.taskId));
+        if (!task) return;
+        const state = classifyTimelineTask(task, cursorTime);
+        bar.classList.remove('state-upcoming', 'state-active', 'state-completed', 'state-expired', 'is-past', 'is-hidden-past');
+        bar.classList.add('state-' + state.key);
+        const isPast = Number(task.end) < cursorTime;
+        if (isPast) bar.classList.add('is-past');
+        if (hidePast && isPast) bar.classList.add('is-hidden-past');
+        bar.title = task.title + ' - ' + state.label;
+    });
+}
+
+function updateTimelineSweep() {
+    if (!timelineSweepLine) return;
+    const currentTime = getCurrentSweepTime();
+    const position = Math.max(0, Math.min(
+        timelineCanvas.scrollWidth || timelineCanvas.clientWidth,
+        getTimelinePosition(currentTime)
+    ));
+    timelineSweepLine.style.left = position + 'px';
+    const label = timelineSweepLine.querySelector('.timeline-sweep-label');
+    if (label) label.textContent = formatSweepDate(currentTime);
+    updateTimelineTaskStates(currentTime);
+}
+
+function createTimelineSweepLine() {
+    const oldLine = timelineCanvas.querySelector('.timeline-sweep-line');
+    if (oldLine) oldLine.remove();
+    timelineSweepLine = document.createElement('div');
+    timelineSweepLine.className = 'timeline-sweep-line';
+    timelineSweepLine.setAttribute('role', 'slider');
+    timelineSweepLine.setAttribute('aria-label', 'Kéo đường quét thời gian');
+    const label = document.createElement('span');
+    label.className = 'timeline-sweep-label';
+    timelineSweepLine.appendChild(label);
+    timelineCanvas.appendChild(timelineSweepLine);
+
+    timelineSweepLine.addEventListener('pointerdown', event => {
+        event.preventDefault();
+        draggingSweepLine = true;
+        manualSweepTime = getCurrentSweepTime();
+        timelineSweepLine.setPointerCapture(event.pointerId);
+    });
+    timelineSweepLine.addEventListener('pointermove', event => {
+        if (!draggingSweepLine) return;
+        const rect = timelineCanvas.getBoundingClientRect();
+        const x = Math.max(0, Math.min(timelineCanvas.scrollWidth, event.clientX - rect.left));
+        const ratio = timelineCanvas.scrollWidth > 0 ? x / timelineCanvas.scrollWidth : 0;
+        manualSweepTime = timelineStart + ratio * (timelineEnd - timelineStart);
+        updateTimelineSweep();
+    });
+    const stopDragging = () => { draggingSweepLine = false; };
+    timelineSweepLine.addEventListener('pointerup', stopDragging);
+    timelineSweepLine.addEventListener('pointercancel', stopDragging);
+}
+
 function updateTimelineSlider() {
     if (!timelineViewport || !timelineSlider) return;
-
-    const maxScroll = Math.max(
-        0,
-        timelineViewport.scrollWidth - timelineViewport.clientWidth
-    );
-
+    const maxScroll = Math.max(0, timelineViewport.scrollWidth - timelineViewport.clientWidth);
     timelineSlider.max = maxScroll;
     timelineSlider.value = timelineViewport.scrollLeft;
     timelineSlider.disabled = maxScroll <= 0;
 }
 
+function renderTimeline() {
+    if (!timelineViewport || !timelineCanvas || !timelineRuler || !timelineLanes) return;
+    const config = window.timelineConfig || {};
+    timelineTasks = getTimelineData();
+    const now = Date.now() / 1000;
+    timelineStart = Number(config.min);
+    timelineEnd = Number(config.max);
+    if (!Number.isFinite(timelineStart) || !Number.isFinite(timelineEnd) || timelineEnd <= timelineStart) {
+        timelineStart = now - 7 * TIMELINE_DAY;
+        timelineEnd = now + 7 * TIMELINE_DAY;
+    }
+    timelinePixelsPerDay = config.mode === 'year' ? 12 : (config.mode === 'month' ? 28 : 75);
+    const totalDays = Math.max(1, (timelineEnd - timelineStart) / TIMELINE_DAY);
+    const canvasWidth = Math.max(timelineViewport.clientWidth, Math.ceil(totalDays * timelinePixelsPerDay));
+    timelineCanvas.style.width = canvasWidth + 'px';
+    renderTimelineRuler();
+    renderTimelineTasks();
+    renderTodayLine();
+    createTimelineSweepLine();
+    updateTimelineSweep();
+    updateTimelineSlider();
+}
+
 if (timelineViewport && timelineSlider) {
     renderTimeline();
-
-    timelineViewport.addEventListener('scroll', () => {
-        timelineSlider.value = timelineViewport.scrollLeft;
-    });
-
+    timelineViewport.addEventListener('scroll', updateTimelineSlider);
     timelineSlider.addEventListener('input', () => {
         timelineViewport.scrollLeft = Number(timelineSlider.value);
     });
-
+    timelineHidePast?.addEventListener('change', () => updateTimelineTaskStates(getCurrentSweepTime()));
+    timelineLiveButton?.addEventListener('click', () => {
+        manualSweepTime = null;
+        draggingSweepLine = false;
+        updateTimelineSweep();
+    });
     window.addEventListener('resize', renderTimeline);
+    setInterval(() => {
+        if (manualSweepTime === null && !draggingSweepLine) updateTimelineSweep();
+    }, 1000);
 }
 
 /* Giọng đọc trình duyệt */
@@ -2065,5 +2299,758 @@ if ('serviceWorker' in navigator) {
 }
 </script>
 
+<style>
+.taskflow-greeting {
+    padding: 12px 18px;
+    margin: 0 0 15px;
+    border-radius: 12px;
+    background: var(--surface, #ffffff);
+    border: 1px solid var(--border, #e5e7eb);
+    font-size: 17px;
+    font-weight: 600;
+}
+
+
+        /* =====================================================
+           TASKFLOW PASTEL UI - chỉ thay đổi giao diện
+           Không thay đổi PHP, truy vấn SQL hoặc JavaScript.
+        ====================================================== */
+        :root {
+            --bg: #f7f3ff;
+            --surface: #ffffff;
+            --text: #39354d;
+            --muted: #858097;
+            --border: #e9e2f3;
+            --primary: #9a83cf;
+            --shadow: 0 8px 24px rgba(117, 94, 158, .09);
+            --pastel-lavender: #eee7fb;
+            --pastel-mint: #e4f3eb;
+            --pastel-peach: #fff0e9;
+            --pastel-blue: #eaf3fc;
+            --pastel-yellow: #fff5dc;
+        }
+
+        body {
+            background:
+                radial-gradient(ellipse at 8% 0%, rgba(225, 212, 248, .55), transparent 34%),
+                radial-gradient(ellipse at 95% 12%, rgba(218, 239, 230, .48), transparent 30%),
+                var(--bg);
+            color: var(--text);
+            font-family: Inter, "Segoe UI", Arial, sans-serif;
+        }
+
+        .sidebar {
+            background: rgba(255, 255, 255, .94);
+            border-right: 1px solid #e9e2f3;
+            box-shadow: 5px 0 25px rgba(117, 94, 158, .045);
+            backdrop-filter: blur(12px);
+        }
+
+        .brand {
+            color: #9278c6;
+            letter-spacing: 1.5px;
+        }
+
+        .nav-link-custom {
+            color: #817a96;
+            border-radius: 13px;
+            font-weight: 600;
+            padding-top: 13px;
+            padding-bottom: 13px;
+            transition: .2s ease;
+        }
+
+        .nav-link-custom:hover,
+        .nav-link-custom.active {
+            color: #755eaa;
+            background: #f0eafb;
+            transform: translateX(2px);
+        }
+
+        .nav-link-custom.active {
+            box-shadow: inset 3px 0 0 #aa94d7;
+        }
+
+        .main {
+            padding-top: 32px;
+            padding-bottom: 42px;
+        }
+
+        .topbar h2 {
+            color: #403956;
+            font-weight: 800;
+            letter-spacing: -.6px;
+        }
+
+        .surface,
+        .stat-card,
+        .search-box,
+        .task-card {
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            box-shadow: var(--shadow);
+        }
+
+        .surface {
+            background: rgba(255, 255, 255, .94);
+        }
+
+        .stat-card {
+            background: linear-gradient(145deg, #fff 0%, #fbf9ff 100%);
+            padding: 22px;
+            transition: transform .2s ease, box-shadow .2s ease;
+        }
+
+        .stat-card:hover,
+        .task-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 12px 28px rgba(117, 94, 158, .12);
+        }
+
+        .stat-label {
+            color: #858097;
+            font-weight: 650;
+        }
+
+        .stat-number {
+            color: #51466d;
+            font-size: 30px;
+            font-weight: 800;
+        }
+
+        .search-box {
+            background: rgba(255, 255, 255, .94);
+            padding: 18px;
+        }
+
+        .form-control,
+        .form-select {
+            color: #49435c;
+            background-color: #fff;
+            border: 1px solid #e8e0f1;
+            border-radius: 11px;
+            min-height: 42px;
+        }
+
+        .form-control:focus,
+        .form-select:focus {
+            color: #49435c;
+            background-color: #fff;
+            border-color: #b6a2dc;
+            box-shadow: 0 0 0 .2rem rgba(174, 151, 215, .17);
+        }
+
+        .btn {
+            border-radius: 11px;
+            font-weight: 650;
+            transition: transform .18s ease, box-shadow .18s ease, background .18s ease;
+        }
+
+        .btn:hover {
+            transform: translateY(-1px);
+        }
+
+        .btn-primary {
+            color: #fff;
+            background: #9a83cf;
+            border-color: #9a83cf;
+            box-shadow: 0 4px 12px rgba(154, 131, 207, .2);
+        }
+
+        .btn-primary:hover,
+        .btn-primary:focus {
+            color: #fff;
+            background: #8870bf;
+            border-color: #8870bf;
+        }
+
+        .btn-outline-primary {
+            color: #826bb5;
+            border-color: #cbbce5;
+        }
+
+        .btn-outline-primary:hover,
+        .btn-outline-primary.active {
+            color: #fff;
+            background: #9a83cf;
+            border-color: #9a83cf;
+        }
+
+        .btn-outline-secondary {
+            color: #77718a;
+            border-color: #ddd6e8;
+        }
+
+        .btn-outline-secondary:hover {
+            color: #554b6d;
+            background: #f0ebf8;
+            border-color: #d8cdea;
+        }
+
+        .task-card {
+            background: #fff;
+            padding: 18px;
+            transition: transform .2s ease, box-shadow .2s ease;
+        }
+
+        .task-title {
+            color: #4c4266;
+            font-size: 15px;
+        }
+
+        .task-title:hover {
+            color: #9278c6;
+        }
+
+        .task-description,
+        .task-meta,
+        .muted {
+            color: #89839b;
+        }
+
+        .priority-Cao {
+            color: #c66d79;
+            background: #fce8eb;
+        }
+
+        .priority-Trung-bình {
+            color: #b28a42;
+            background: #fff3d9;
+        }
+
+        .priority-Thấp {
+            color: #579879;
+            background: #e6f4ec;
+        }
+
+        .status-label {
+            color: #806ab0;
+            background: #f0eafb;
+        }
+
+        .view-tabs a {
+            color: #817a96;
+            background: rgba(255,255,255,.72);
+            border-color: #e6deef;
+            border-radius: 11px;
+            padding: 9px 15px;
+            font-weight: 650;
+            transition: .18s ease;
+        }
+
+        .view-tabs a:hover {
+            color: #806ab0;
+            background: #f1ebfa;
+        }
+
+        .view-tabs a.active {
+            color: #fff;
+            background: #9a83cf;
+            border-color: #9a83cf;
+            box-shadow: 0 4px 10px rgba(154, 131, 207, .18);
+        }
+
+        .board-column {
+            background: rgba(238, 231, 251, .55);
+            border: 1px solid #e5dcf1;
+            border-radius: 16px;
+        }
+
+        .board-column:nth-child(2) {
+            background: rgba(255, 245, 220, .55);
+        }
+
+        .board-column:nth-child(3) {
+            background: rgba(228, 243, 235, .65);
+        }
+
+        .board-column.drag-over {
+            background: #eee7fb;
+            border-color: #a891d3;
+        }
+
+        .calendar-cell {
+            background: #fff;
+            border-color: #e9e2f3;
+            border-radius: 12px;
+        }
+
+        .calendar-cell[style*="border:2px"] {
+            background: #f8f4ff;
+        }
+
+        .calendar-task {
+            color: #675887;
+            background: #f0eafb;
+            border-radius: 7px;
+            padding: 6px;
+        }
+
+        .calendar-task:hover {
+            color: #554477;
+            background: #e7def7;
+        }
+
+        .timeline-viewport {
+            border-color: #e8e0f1;
+            border-radius: 14px;
+            box-shadow: inset 0 1px 3px rgba(117, 94, 158, .035);
+        }
+
+        .timeline-legend {
+            background: #fbf9ff;
+            border: 1px solid #e9e2f3;
+            border-radius: 13px;
+        }
+
+        .timeline-sweep-label {
+            background: #d9828c;
+        }
+
+        .timeline-sweep-line::before {
+            border-left-color: #d9828c;
+        }
+
+        .empty-state {
+            background: rgba(255,255,255,.8);
+            border: 1px dashed #d9cde9;
+            border-radius: 18px;
+        }
+
+        .form-check-input {
+            border-color: #cfc4df;
+        }
+
+        .form-check-input:checked {
+            background-color: #9a83cf;
+            border-color: #9a83cf;
+        }
+
+        /* Giữ chế độ tối đang có, không làm mất tùy chọn của người dùng. */
+        body.dark-mode {
+            --bg: #191725;
+            --surface: #252235;
+            --text: #f0edf7;
+            --muted: #b3acc5;
+            --border: #3b354e;
+            --primary: #b29bdf;
+            --shadow: 0 8px 24px rgba(0, 0, 0, .2);
+            background: #191725;
+            color: var(--text);
+        }
+
+        body.dark-mode .sidebar,
+        body.dark-mode .surface,
+        body.dark-mode .search-box,
+        body.dark-mode .task-card,
+        body.dark-mode .calendar-cell {
+            background: #252235;
+            border-color: #3b354e;
+        }
+
+        body.dark-mode .topbar h2,
+        body.dark-mode .stat-number,
+        body.dark-mode .task-title {
+            color: #f0edf7;
+        }
+
+        body.dark-mode .form-control,
+        body.dark-mode .form-select {
+            color: #f0edf7;
+            background-color: #252235;
+            border-color: #49415d;
+        }
+
+        body.dark-mode .view-tabs a {
+            color: #c1b8d4;
+            background: #252235;
+            border-color: #49415d;
+        }
+
+        body.dark-mode .view-tabs a.active {
+            color: #fff;
+            background: #806ab0;
+            border-color: #806ab0;
+        }
+
+        body.dark-mode .board-column,
+        body.dark-mode .timeline-legend,
+        body.dark-mode .empty-state {
+            background: #211e30;
+            border-color: #49415d;
+        }
+
+        body.dark-mode .calendar-task {
+            color: #e4daf6;
+            background: #39304e;
+        }
+
+        @media (max-width: 650px) {
+            .main {
+                padding: 18px 12px 30px;
+            }
+
+            .topbar {
+                gap: 14px;
+            }
+
+            .topbar h2 {
+                font-size: 23px;
+            }
+
+            .search-box {
+                padding: 13px;
+            }
+
+            .task-card {
+                padding: 14px;
+            }
+
+            .view-tabs {
+                gap: 6px;
+            }
+
+            .view-tabs a {
+                padding: 8px 10px;
+                font-size: 12px;
+            }
+        }
+
+
+
+        /* =====================================================
+           TASKFLOW PASTEL MIX DECOR - trang trí giao diện
+           Chỉ bổ sung CSS, không thay đổi chức năng.
+        ====================================================== */
+
+        body {
+            position: relative;
+            isolation: isolate;
+            background-image:
+                radial-gradient(circle at 7% 15%, rgba(226, 215, 250, .52) 0 2px, transparent 3px),
+                radial-gradient(circle at 91% 28%, rgba(197, 229, 211, .58) 0 3px, transparent 4px),
+                radial-gradient(circle at 83% 82%, rgba(255, 220, 213, .52) 0 2px, transparent 3px),
+                radial-gradient(ellipse at 8% 0%, rgba(225, 212, 248, .55), transparent 34%),
+                radial-gradient(ellipse at 95% 12%, rgba(218, 239, 230, .48), transparent 30%),
+                #f7f3ff;
+            background-attachment: fixed;
+        }
+
+        /* Họa tiết nhỏ ở hai góc, không chắn thao tác */
+        body::before,
+        body::after {
+            position: fixed;
+            z-index: -1;
+            pointer-events: none;
+            user-select: none;
+            line-height: 1;
+            opacity: .45;
+        }
+
+        body::before {
+            content: "✿";
+            top: 105px;
+            right: 30px;
+            color: #c7b4e8;
+            font-size: 34px;
+            transform: rotate(-14deg);
+            text-shadow: 18px 35px 0 rgba(173, 211, 190, .7);
+        }
+
+        body::after {
+            content: "✦";
+            left: 27px;
+            bottom: 35px;
+            color: #e9c7a7;
+            font-size: 28px;
+            text-shadow: 22px -26px 0 rgba(190, 176, 222, .7);
+        }
+
+        .main {
+            position: relative;
+        }
+
+        .topbar {
+            position: relative;
+        }
+
+        .topbar h2 {
+            position: relative;
+            display: inline-block;
+        }
+
+        .topbar h2::after {
+            content: "";
+            display: block;
+            width: 54px;
+            height: 4px;
+            margin-top: 7px;
+            border-radius: 99px;
+            background: linear-gradient(90deg, #b8a2e2, #b9dfca, #f3c9bd);
+            opacity: .9;
+        }
+
+        .surface,
+        .stat-card,
+        .search-box,
+        .task-card,
+        .board-column,
+        .timeline-legend,
+        .empty-state {
+            position: relative;
+            overflow: hidden;
+        }
+
+        .surface::before,
+        .stat-card::before,
+        .search-box::before,
+        .task-card::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 18px;
+            right: 18px;
+            height: 3px;
+            border-radius: 0 0 99px 99px;
+            background: linear-gradient(90deg, #d9cafa, #c8e8d5, #f7d7ce, #d5e7f7);
+            opacity: .8;
+            pointer-events: none;
+        }
+
+        .stat-card:nth-child(4n + 1) {
+            background: linear-gradient(145deg, #fff 0%, #f5f0ff 100%);
+        }
+
+        .stat-card:nth-child(4n + 2) {
+            background: linear-gradient(145deg, #fff 0%, #eff8f2 100%);
+        }
+
+        .stat-card:nth-child(4n + 3) {
+            background: linear-gradient(145deg, #fff 0%, #fff3ef 100%);
+        }
+
+        .stat-card:nth-child(4n + 4) {
+            background: linear-gradient(145deg, #fff 0%, #eff6fd 100%);
+        }
+
+        .task-card {
+            background-image: linear-gradient(135deg, rgba(250, 247, 255, .55), rgba(255, 255, 255, 0) 48%);
+        }
+
+        .task-card::after {
+            content: "✧";
+            position: absolute;
+            right: 13px;
+            top: 9px;
+            color: rgba(166, 145, 204, .38);
+            font-size: 18px;
+            pointer-events: none;
+        }
+
+        .btn-primary {
+            background-image: linear-gradient(120deg, #a18bd2, #8e79c1);
+        }
+
+        .btn-success {
+            background-image: linear-gradient(120deg, #9bcdb0, #7fb995);
+            border-color: #91c5a5;
+        }
+
+        .btn-warning {
+            background-image: linear-gradient(120deg, #f3d99f, #ebc77e);
+            border-color: #ebd096;
+        }
+
+        .btn-danger {
+            background-image: linear-gradient(120deg, #edaaa9, #df9298);
+            border-color: #e5a0a1;
+        }
+
+        .view-tabs a,
+        .nav-link-custom,
+        .btn,
+        .task-card,
+        .stat-card {
+            transition: transform .2s ease, box-shadow .2s ease, background-color .2s ease;
+        }
+
+        .view-tabs a:hover,
+        .nav-link-custom:hover {
+            transform: translateY(-1px);
+        }
+
+        .board-column {
+            border-radius: 18px;
+        }
+
+        .board-column:nth-child(4n + 1) {
+            background: linear-gradient(180deg, #f5f0ff, #fff 45%);
+        }
+
+        .board-column:nth-child(4n + 2) {
+            background: linear-gradient(180deg, #eff8f2, #fff 45%);
+        }
+
+        .board-column:nth-child(4n + 3) {
+            background: linear-gradient(180deg, #fff3ef, #fff 45%);
+        }
+
+        .board-column:nth-child(4n + 4) {
+            background: linear-gradient(180deg, #eff6fd, #fff 45%);
+        }
+
+        .empty-state {
+            background:
+                radial-gradient(circle at 18% 22%, rgba(218, 205, 244, .32), transparent 22%),
+                radial-gradient(circle at 82% 78%, rgba(207, 235, 216, .36), transparent 24%),
+                #fff;
+            border-radius: 20px;
+        }
+
+        .empty-state::before {
+            content: "☁  ✧  ♡";
+            display: block;
+            margin-bottom: 10px;
+            color: #b7a5d8;
+            font-size: 23px;
+            letter-spacing: 8px;
+        }
+
+        body.dark-mode {
+            background-image:
+                radial-gradient(circle at 7% 15%, rgba(135, 112, 180, .12) 0 2px, transparent 3px),
+                radial-gradient(circle at 91% 28%, rgba(117, 166, 137, .12) 0 3px, transparent 4px),
+                linear-gradient(135deg, #191725, #211e30);
+        }
+
+        body.dark-mode .stat-card:nth-child(n),
+        body.dark-mode .board-column:nth-child(n),
+        body.dark-mode .empty-state {
+            background: #211e30;
+        }
+
+        body.dark-mode .task-card {
+            background-image: linear-gradient(135deg, rgba(137, 115, 177, .10), transparent 55%);
+        }
+
+        body.dark-mode .topbar h2::after {
+            opacity: .65;
+        }
+
+        @media (max-width: 650px) {
+            body::before {
+                top: 85px;
+                right: 12px;
+                font-size: 25px;
+                opacity: .3;
+            }
+
+            body::after {
+                left: 10px;
+                bottom: 12px;
+                font-size: 22px;
+                opacity: .3;
+            }
+
+            .task-card::after {
+                display: none;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .view-tabs a,
+            .nav-link-custom,
+            .btn,
+            .task-card,
+            .stat-card {
+                transition: none !important;
+            }
+        }
+
+    </style>
+
+<script>
+(function () {
+    const hour = new Date().getHours();
+
+    let greeting = 'Chào buổi tối!';
+
+    if (hour >= 5 && hour < 11) {
+        greeting = 'Chào buổi sáng! Chúc bạn một ngày làm việc hiệu quả.';
+    } else if (hour >= 11 && hour < 13) {
+        greeting = 'Chào buổi trưa! Chúc bạn nghỉ ngơi vui vẻ.';
+    } else if (hour >= 13 && hour < 18) {
+        greeting = 'Chào buổi chiều! Chúc bạn hoàn thành tốt công việc.';
+    } else {
+        greeting = 'Chào buổi tối! Chúc bạn có một buổi tối thư giãn.';
+    }
+
+    const topbar = document.querySelector('.topbar');
+
+    if (topbar && !document.querySelector('.taskflow-greeting')) {
+        const element = document.createElement('div');
+        element.className = 'taskflow-greeting';
+        element.textContent = greeting;
+        topbar.insertAdjacentElement('afterend', element);
+    }
+})();
+</script>
+<script>
+/* Chọn tất cả / Bỏ chọn tất cả */
+(function () {
+    const selectAllButton = document.getElementById('selectAllTasks');
+    if (!selectAllButton) return;
+
+    function getTaskCheckboxes() {
+        return Array.from(document.querySelectorAll(
+            'input.task-checkbox[type="checkbox"]'
+        ));
+    }
+
+    function updateSelectAllButton() {
+        const checkboxes = getTaskCheckboxes();
+        const allChecked = checkboxes.length > 0 &&
+            checkboxes.every(function (checkbox) {
+                return checkbox.checked;
+            });
+
+        selectAllButton.innerHTML = allChecked
+            ? '<i class="bi bi-x-square"></i> Bỏ chọn tất cả'
+            : '<i class="bi bi-check-all"></i> Chọn tất cả';
+
+        selectAllButton.disabled = checkboxes.length === 0;
+    }
+
+    selectAllButton.addEventListener('click', function (event) {
+        event.preventDefault();
+
+        const checkboxes = getTaskCheckboxes();
+        if (checkboxes.length === 0) {
+            updateSelectAllButton();
+            return;
+        }
+
+        const allChecked = checkboxes.every(function (checkbox) {
+            return checkbox.checked;
+        });
+
+        // Nếu tất cả đã được chọn thì bỏ chọn toàn bộ;
+        // nếu chưa thì chọn toàn bộ.
+        checkboxes.forEach(function (checkbox) {
+            checkbox.checked = !allChecked;
+            checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+
+        updateSelectAllButton();
+    });
+
+    // Cập nhật tên nút khi người dùng tự tích/bỏ tích từng công việc.
+    document.querySelectorAll('.task-checkbox').forEach(function (checkbox) {
+        checkbox.addEventListener('change', updateSelectAllButton);
+    });
+
+    updateSelectAllButton();
+})();
+</script>
 </body>
 </html>
