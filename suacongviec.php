@@ -29,41 +29,6 @@ if (!$task) {
 $originalStartDate = $task['start_date'];
 $originalStartTime = substr($task['start_time'], 0, 5);
 
-$stmt = $conn->prepare(
-    "SELECT id, name FROM projects WHERE user_id = ? ORDER BY name"
-);
-$stmt->bind_param("i", $userId);
-$stmt->execute();
-$projects = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-$stmt->close();
-
-$stmt = $conn->prepare(
-    "SELECT id, name FROM tags WHERE user_id = ? ORDER BY name"
-);
-$stmt->bind_param("i", $userId);
-$stmt->execute();
-$tags = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-$stmt->close();
-
-$stmt = $conn->prepare(
-    "SELECT project_id FROM task_projects WHERE task_id = ? LIMIT 1"
-);
-$stmt->bind_param("i", $taskId);
-$stmt->execute();
-$currentProject = $stmt->get_result()->fetch_assoc();
-$stmt->close();
-
-$stmt = $conn->prepare(
-    "SELECT tag_id FROM task_tags WHERE task_id = ?"
-);
-$stmt->bind_param("i", $taskId);
-$stmt->execute();
-$currentTags = array_map(
-    'intval',
-    array_column($stmt->get_result()->fetch_all(MYSQLI_ASSOC), 'tag_id')
-);
-$stmt->close();
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $title = trim($_POST['title'] ?? '');
     $description = trim($_POST['description'] ?? '');
@@ -71,17 +36,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $startTime = $_POST['start_time'] ?? '';
     $deadlineInput = trim($_POST['deadline'] ?? '');
     $status = $_POST['status'] ?? '';
-    $projectId = (int)($_POST['project_id'] ?? 0);
-    $tagIds = $_POST['tag_ids'] ?? [];
-
-    if (!is_array($tagIds)) {
-        $tagIds = [];
-    }
-
-    $tagIds = array_values(array_unique(array_filter(
-        array_map('intval', $tagIds),
-        fn($id) => $id > 0
-    )));
 
     if ($title === '') {
         $error = 'Vui lòng nhập tên công việc.';
@@ -115,46 +69,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    if ($error === '' && $projectId > 0) {
-        $check = $conn->prepare(
-            "SELECT id FROM projects WHERE id = ? AND user_id = ?"
-        );
-        $check->bind_param("ii", $projectId, $userId);
-        $check->execute();
-        $valid = $check->get_result()->num_rows > 0;
-        $check->close();
-
-        if (!$valid) {
-            $error = 'Dự án không hợp lệ.';
-        }
-    }
-
-    if ($error === '' && $tagIds) {
-        $marks = implode(',', array_fill(0, count($tagIds), '?'));
-        $types = 'i' . str_repeat('i', count($tagIds));
-        $values = array_merge([$userId], $tagIds);
-
-        $check = $conn->prepare(
-            "SELECT COUNT(*) AS total FROM tags
-             WHERE user_id = ? AND id IN ($marks)"
-        );
-        $check->bind_param($types, ...$values);
-        $check->execute();
-        $count = (int)$check->get_result()->fetch_assoc()['total'];
-        $check->close();
-
-        if ($count !== count($tagIds)) {
-            $error = 'Có nhãn không hợp lệ.';
-        }
-    }
-
     if ($error === '') {
         $priority = phanLoaiUuTienEdit($title, $description);
 
         $conn->begin_transaction();
 
         try {
-            // Cập nhật công việc
+            // Cập nhật thông tin công việc
             $stmt = $conn->prepare(
                 "UPDATE tasks
                  SET title = ?, description = ?, start_date = ?,
@@ -178,6 +99,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$stmt->execute()) {
                 throw new Exception('Không thể cập nhật công việc.');
             }
+
             $stmt->close();
 
             // Nếu ngày hoặc giờ bắt đầu thay đổi thì cập nhật lời nhắc
@@ -229,7 +151,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $checkReminder->bind_param("i", $taskId);
                     $checkReminder->execute();
-                    $hasReminder = $checkReminder->get_result()->num_rows > 0;
+
+                    $hasReminder = $checkReminder
+                        ->get_result()
+                        ->num_rows > 0;
+
                     $checkReminder->close();
 
                     if (!$hasReminder) {
@@ -258,45 +184,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            // Cập nhật dự án
-            $stmt = $conn->prepare(
-                "DELETE FROM task_projects WHERE task_id = ?"
-            );
-            $stmt->bind_param("i", $taskId);
-            $stmt->execute();
-            $stmt->close();
-
-            if ($projectId > 0) {
-                $stmt = $conn->prepare(
-                    "INSERT INTO task_projects (task_id, project_id)
-                     VALUES (?, ?)"
-                );
-                $stmt->bind_param("ii", $taskId, $projectId);
-                $stmt->execute();
-                $stmt->close();
-            }
-
-            // Cập nhật nhãn
-            $stmt = $conn->prepare(
-                "DELETE FROM task_tags WHERE task_id = ?"
-            );
-            $stmt->bind_param("i", $taskId);
-            $stmt->execute();
-            $stmt->close();
-
-            if ($tagIds) {
-                $stmt = $conn->prepare(
-                    "INSERT INTO task_tags (task_id, tag_id) VALUES (?, ?)"
-                );
-
-                foreach ($tagIds as $tagId) {
-                    $stmt->bind_param("ii", $taskId, $tagId);
-                    $stmt->execute();
-                }
-
-                $stmt->close();
-            }
-
             $conn->commit();
 
             thongBao('success', 'Đã cập nhật công việc và lời nhắc.');
@@ -308,27 +195,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    // Giữ lại dữ liệu đã nhập nếu có lỗi
     $task['title'] = $title;
     $task['description'] = $description;
     $task['start_date'] = $startDate;
     $task['start_time'] = $startTime;
     $task['deadline'] = $deadline;
     $task['status'] = $status;
-    $currentProject = ['project_id' => $projectId];
-    $currentTags = $tagIds;
 }
 
-/* Hàm phân loại ưu tiên giống chức năng thêm việc */
+/* Hàm phân loại ưu tiên */
 function phanLoaiUuTienEdit($title, $description = '') {
     $text = mb_strtolower($title . ' ' . $description, 'UTF-8');
 
-    foreach (['gấp', 'khẩn', 'deadline', 'thi', 'nộp bài', 'báo cáo', 'họp', 'sự cố'] as $word) {
+    foreach (
+        ['gấp', 'khẩn', 'deadline', 'thi', 'nộp bài', 'báo cáo', 'họp', 'sự cố']
+        as $word
+    ) {
         if (mb_strpos($text, $word) !== false) {
             return 'Cao';
         }
     }
 
-    foreach (['giải trí', 'xem phim', 'nghe nhạc', 'tham khảo', 'việc phụ', 'không gấp', 'dọn dẹp', 'mua sắm'] as $word) {
+    foreach (
+        ['giải trí', 'xem phim', 'nghe nhạc', 'tham khảo', 'việc phụ',
+         'không gấp', 'dọn dẹp', 'mua sắm']
+        as $word
+    ) {
         if (mb_strpos($text, $word) !== false) {
             return 'Thấp';
         }
@@ -338,6 +231,7 @@ function phanLoaiUuTienEdit($title, $description = '') {
 }
 
 $deadlineValue = '';
+
 if (!empty($task['deadline'])) {
     $deadlineValue = date(
         'Y-m-d\TH:i',
@@ -351,89 +245,153 @@ if (!empty($task['deadline'])) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+
     <title>Sửa công việc - TASKFLOW</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <style>
+        body {
+            min-height: 100vh;
+            background:
+                radial-gradient(circle at 8% 10%, #f0e8ff, transparent 27rem),
+                radial-gradient(circle at 92% 85%, #e4f6ed, transparent 27rem),
+                #f8f7fc;
+            color: #514666;
+        }
+
+        .task-form-card {
+            background: rgba(255,255,255,.94);
+            border: 1px solid #e9e0f4;
+            border-radius: 20px;
+            box-shadow: 0 9px 28px rgba(117,94,158,.10);
+        }
+
+        h3 {
+            font-weight: 850;
+            background: linear-gradient(95deg,#7861b4,#d47fa7 55%,#69a995);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+
+        .form-control,
+        .form-select {
+            border: 1px solid #e3d9ef;
+            border-radius: 11px;
+        }
+
+        .form-control:focus,
+        .form-select:focus {
+            border-color: #b69cde;
+            box-shadow: 0 0 0 .2rem rgba(173,148,215,.16);
+        }
+
+        .btn {
+            border-radius: 11px;
+            font-weight: 650;
+        }
+
+        .btn-primary {
+            border: 0;
+            background: linear-gradient(110deg,#9b83d0,#c18fc8);
+        }
+    </style>
 </head>
 
-<body class="bg-light">
+<body>
 <div class="container py-4" style="max-width:850px">
 
     <div class="d-flex justify-content-between align-items-center mb-4">
-        <h3>Sửa công việc</h3>
-        <a href="index.php" class="btn btn-outline-secondary">Quay lại</a>
+        <h3>✿ Sửa công việc</h3>
+
+        <a href="index.php" class="btn btn-outline-secondary">
+            ← Quay lại
+        </a>
     </div>
 
     <?php if ($error): ?>
-        <div class="alert alert-danger"><?= e($error) ?></div>
+        <div class="alert alert-danger">
+            <?= e($error) ?>
+        </div>
     <?php endif; ?>
 
-    <div class="card shadow-sm">
+    <div class="task-form-card">
         <div class="card-body p-4">
 
             <form method="POST">
                 <input type="hidden" name="task_id" value="<?= $taskId ?>">
 
                 <label class="form-label">Tên công việc *</label>
-                <input class="form-control mb-3" name="title"
-                       value="<?= e($task['title']) ?>" required>
+                <input
+                    class="form-control mb-3"
+                    name="title"
+                    value="<?= e($task['title']) ?>"
+                    required
+                >
 
                 <label class="form-label">Mô tả</label>
-                <textarea class="form-control mb-3" name="description" rows="3"><?= e($task['description']) ?></textarea>
+                <textarea
+                    class="form-control mb-3"
+                    name="description"
+                    rows="3"
+                ><?= e($task['description']) ?></textarea>
 
                 <div class="row">
                     <div class="col-md-6">
                         <label class="form-label">Ngày bắt đầu</label>
-                        <input class="form-control mb-3" type="date" name="start_date"
-                               value="<?= e($task['start_date']) ?>" required>
+                        <input
+                            class="form-control mb-3"
+                            type="date"
+                            name="start_date"
+                            value="<?= e($task['start_date']) ?>"
+                            required
+                        >
                     </div>
 
                     <div class="col-md-6">
                         <label class="form-label">Giờ bắt đầu</label>
-                        <input class="form-control mb-3" type="time" name="start_time"
-                               value="<?= e(substr($task['start_time'], 0, 5)) ?>" required>
+                        <input
+                            class="form-control mb-3"
+                            type="time"
+                            name="start_time"
+                            value="<?= e(substr($task['start_time'], 0, 5)) ?>"
+                            required
+                        >
                     </div>
                 </div>
 
                 <label class="form-label">Hạn hoàn thành</label>
-                <input class="form-control mb-3" type="datetime-local"
-                       name="deadline" value="<?= e($deadlineValue) ?>">
+                <input
+                    class="form-control mb-3"
+                    type="datetime-local"
+                    name="deadline"
+                    value="<?= e($deadlineValue) ?>"
+                >
 
                 <label class="form-label">Mức ưu tiên hiện tại</label>
-                <input class="form-control mb-3"
-                       value="<?= e($task['priority']) ?> (tự phân loại khi lưu)" disabled>
+                <input
+                    class="form-control mb-3"
+                    value="<?= e($task['priority']) ?> (tự phân loại khi lưu)"
+                    disabled
+                >
 
                 <label class="form-label">Trạng thái</label>
-                <select class="form-select mb-3" name="status">
+                <select class="form-select mb-4" name="status">
                     <?php foreach (statusList() as $item): ?>
-                        <option value="<?= e($item) ?>"
-                            <?= $task['status'] === $item ? 'selected' : '' ?>>
+                        <option
+                            value="<?= e($item) ?>"
+                            <?= $task['status'] === $item ? 'selected' : '' ?>
+                        >
                             <?= e($item) ?>
                         </option>
                     <?php endforeach; ?>
                 </select>
 
-                <label class="form-label">Dự án</label>
-                <select class="form-select mb-3" name="project_id">
-                    <option value="0">Không chọn dự án</option>
-                    <?php foreach ($projects as $project): ?>
-                        <option value="<?= (int)$project['id'] ?>"
-                            <?= (int)($currentProject['project_id'] ?? 0) === (int)$project['id'] ? 'selected' : '' ?>>
-                            <?= e($project['name']) ?>
-                        </option>
-                    <?php endforeach; ?>
-                </select>
-
-                <label class="form-label">Nhãn</label>
-                <select class="form-select mb-4" name="tag_ids[]" multiple size="4">
-                    <?php foreach ($tags as $tag): ?>
-                        <option value="<?= (int)$tag['id'] ?>"
-                            <?= in_array((int)$tag['id'], $currentTags, true) ? 'selected' : '' ?>>
-                            <?= e($tag['name']) ?>
-                        </option>
-                    <?php endforeach; ?>
-                </select>
-
-                <button class="btn btn-primary w-100">Lưu thay đổi</button>
+                <button class="btn btn-primary w-100 py-2">
+                    ✿ Lưu thay đổi
+                </button>
             </form>
 
         </div>
